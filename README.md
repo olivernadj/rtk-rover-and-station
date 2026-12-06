@@ -5,7 +5,7 @@ PlatformIO firmware for ESP32-S3 + u-blox ZED-F9P providing centimeter-level GNS
 - **Stationary (Base Station)** -- uses a known fixed position (or survey-in) to generate RTCM corrections broadcast to one or more NTRIP casters simultaneously, while publishing position metrics via MQTT.
 - **Rover (Mobile Unit)** -- receives NTRIP RTK corrections and feeds them to the ZED-F9P for cm-level accuracy. Runs on either a headless ESP32-S3 devkit or an ESP32-2432S028 USB-C "CYD" with a full 320x240 touchscreen HUD (preset A/B/C/D registers, live ↔/↕ distance to selected preset).
 
-Both modes share: ZED-F9P I2C driver, multi-AP WiFi manager, NTP sync, MQTT telemetry, and a status LED (NeoPixel on S3, three-GPIO RGB on CYD).
+Both modes share: ZED-F9P I2C driver, multi-AP WiFi manager, NTP sync, MQTT telemetry over TLS (`iot.katatai.com:8883`), and a status LED (NeoPixel on S3, three-GPIO RGB on CYD).
 
 ## Hardware
 
@@ -54,6 +54,7 @@ Edit `src/config.h` to set your base station coordinates and other site-specific
 pio run -e stationary -t upload   # Base station (ESP32-S3)
 pio run -e rover -t upload        # Rover on ESP32-S3 devkit (headless + NullDisplay)
 pio run -e rover-cyd -t upload    # Rover on ESP32-2432S028 CYD with touchscreen HUD
+pio run -e stationary-bench -t upload  # Bench rig: stationary on a bare S3, no ZED-F9P (see below)
 pio device monitor --baud 115200  # Serial monitor
 ```
 
@@ -68,11 +69,11 @@ Mode is selected at compile time via `build_flags` in `platformio.ini` (`-D MODE
 ```
                     Both modes
                     ----------
-ZED-F9P (I2C) --> gnss.cpp --> metrics.cpp --> mqtt_manager.cpp --> MQTT broker
+ZED-F9P (I2C) --> gnss.cpp --> metrics.cpp --> mqtt_manager.cpp --(TLS)--> MQTT broker
 
                     Stationary only
                     ----------------
-ZED-F9P (RTCM) --> gnss.cpp (processRTCM callback) --> ntrip_broadcaster.cpp --> NTRIP caster(s)
+ZED-F9P (RTCM) --> gnss.cpp (processRTCM callback) --> ntrip_broadcaster.cpp --(TCP or TLS)--> NTRIP caster(s)
 
                     Rover only
                     ----------
@@ -89,9 +90,12 @@ NTRIP caster --> ntrip_client.cpp --> ZED-F9P (pushRawData)
 | `gnss.h` / `.cpp` | both | ZED-F9P I2C driver; stationary enables RTCM output via `processRTCM` callback |
 | `metrics.h` / `.cpp` | both | JSON payload formatter (stack buffer, no heap) |
 | `wifi_manager.h` / `.cpp` | both | Multi-AP WiFi with Ticker reconnect |
-| `mqtt_manager.h` / `.cpp` | both | AsyncMqttClient wrapper with Ticker reconnect |
+| `mqtt_manager.h` / `.cpp` | both | ESP-IDF `esp_mqtt` over TLS: status topic + last will, planned disconnect, auth back-off |
+| `ca_bundle.h` | both | Root CAs (ISRG X1/X2, Root YE/YR) for MQTT and NTRIP TLS |
+| `clock_sync.h` | both | `clockIsSet()`: NTP gate for TLS and metrics |
 | `status_led.h` / `.cpp` | both | NeoPixel blink state machine |
-| `ntrip_broadcaster.h` / `.cpp` | stationary | NTRIP v1 SOURCE protocol, simultaneous multi-caster RTCM broadcast |
+| `ntrip_broadcaster.h` / `.cpp` | stationary | NTRIP v1 SOURCE protocol, simultaneous multi-caster RTCM broadcast (plain TCP or TLS per caster) |
+| `gnss_mock.h` / `.cpp` | bench | Fake GNSS data + RTCM3 generator (`-D GNSS_MOCK`, `env:stationary-bench` only) |
 | `ntrip_client.h` / `.cpp` | rover | NTRIP correction client |
 | `display.h` | rover | `IDisplay` abstract interface + `NullDisplay` default |
 | `logger.h` | both | Header-only dual-backend logging (Serial + MQTT) |
@@ -105,9 +109,11 @@ All compile-time constants live in `src/config.h`: I2C pins, GPS sample interval
 
 `secrets.h` declares extern symbols; `secrets.cpp` defines the values. This split avoids multiple-definition linker errors.
 
-**Stationary secrets:** WiFi credentials, MQTT broker, `NtripCasterConfig NTRIP_CASTERS[]` array (host, port, mountpoint, user, password -- one entry per caster).
+**MQTT secrets (both modes):** `MQTT_HOST` (`iot.katatai.com` -- connect by name, the broker routes on SNI), `MQTT_PORT` (8883, TLS only), `MQTT_USER` (`rtk`), `MQTT_PASSWORD`.
 
-**Rover secrets:** WiFi credentials, MQTT broker, single NTRIP caster fields.
+**Stationary secrets:** WiFi credentials, `NtripCasterConfig NTRIP_CASTERS[]` array (host, port, mountpoint, user, password, tls -- one entry per caster). `tls = true` uses `WiFiClientSecure` verified against `ca_bundle.h`; use it for iot.katatai.com:2102. Never send an encoder password to a plain-TCP port of a caster that offers TLS. A `#ifdef BENCH_BUILD` block holds the bench rig's own caster list (test mountpoint only).
+
+**Rover secrets:** WiFi credentials, single NTRIP caster fields. iot.katatai.com:2101 is plain TCP and needs no login: leave `NTRIP_USER` empty and no `Authorization` header is sent.
 
 **OTA secrets** (when `OTA_ENABLED`): `OTA_USER` and `OTA_PASSWORD` for HTTP Basic Auth against your OTA server.
 
@@ -135,12 +141,24 @@ Blink burst every 5 seconds, highest priority first:
 | Yellow 3x | MQTT down |
 | Blue 1x | All systems OK |
 
-Status is also printed to serial every 5 seconds:
+Status changes are logged (serial + MQTT):
 ```
 [STATUS] OK (wifi=1 gnss=1 ntp=1 mqtt=1 ntrip=1)
 ```
 
-## MQTT Metrics
+If the status stays non-OK for `HEALTH_REBOOT_TIMEOUT_MS` (15 min), the device closes its casters, publishes MQTT `offline` and reboots. OTA keeps polling every `OTA_CHECK_INTERVAL_MS` in between, so a faulty build can always be replaced over the air.
+
+## MQTT
+
+TLS to `iot.katatai.com:8883` (ESP-IDF `esp_mqtt`, MQTT 3.1.1, clean session, keepalive 60 s, user `rtk`, client id = hostname). The client starts only after NTP sync (certificate dates) and reconnects by itself; after `Not authorized` it backs off for 5 minutes.
+
+| Topic | QoS | Retain | Payload |
+|---|---|---|---|
+| `mqtt/metrics/v2` | 0 | no | Metrics JSON (below), only once the clock is set |
+| `mqtt/logs/v<fw>/<mode>/<hostname>` | 0 | no | `logMsg()` lines |
+| `mqtt/status/<mode>/<hostname>` | 1 | yes | `online` on every connect; `offline` before a planned disconnect (OTA, health reboot) and as the last will (power/WiFi loss: broker publishes it after ~90 s) |
+
+### Metrics
 
 Published to `mqtt/metrics/v2` as JSON:
 
@@ -167,6 +185,8 @@ Published to `mqtt/metrics/v2` as JSON:
 ## Rover on the CYD (`env:rover-cyd`)
 
 An alternate rover host targeting the **ESP32-2432S028 USB-C** "Cheap Yellow Display" (plain ESP32-WROOM-32 + 320x240 ILI9341 TFT + resistive XPT2046 touch + onboard active-LOW RGB LED). Ships a full interactive HUD; the ESP32-S3 rover env is unchanged and still supported.
+
+**Heap note (0.14.0):** the CYD has no PSRAM. MQTT over TLS adds one TLS session (~40-50 KB of internal heap while connected) plus the 6 KB esp_mqtt task stack; NTRIP stays plain TCP (iot.katatai.com:2101), so no second session. The binary grew to ~1.08 MB (83 % of the 1.25 MB app partition). `display->init()` runs before WiFi/MQTT so the HUD sprite still gets its contiguous block; check `[MQTT] Connected ... (heap free=... largest=...)` in the log on the first boot.
 
 ### Wiring
 
@@ -214,9 +234,18 @@ Bench-test the HUD without a ZED attached by uncommenting `-D CYD_FAKE_STATE` in
 
 OTA is opt-in. Add `-D OTA_ENABLED` to `build_flags` in `platformio.ini` to enable it. Without this flag, zero OTA code is compiled.
 
-When enabled, the device polls a manifest URL every 5 minutes over HTTPS with Basic Auth. If the firmware version has changed, it streams the new binary directly to flash using an internal SRAM IO buffer, shuts down WiFi to ensure exclusive SPI bus access, verifies the image hash, and reboots automatically.
+When enabled, the device polls a manifest URL every 5 minutes over HTTPS with Basic Auth. If the firmware version has changed, it closes its NTRIP connections, publishes MQTT `offline` and stops the MQTT client (planned disconnect, frees the TLS heap), streams the new binary directly to flash using an internal SRAM IO buffer, shuts down WiFi to ensure exclusive SPI bus access, verifies the image hash, and reboots automatically. Each check logs the internal heap (`[OTA] Heap at manifest check: free=... largest=... min=...`).
 
 Configure the server URL in `src/config.h` and credentials in `src/secrets.cpp`. See [docs/OTA.md](docs/OTA.md) for full instructions on setting up your own OTA server.
+
+## Bench rig (`env:stationary-bench`)
+
+Stationary firmware for a bare ESP32-S3 with no ZED-F9P, for testing MQTT, NTRIP and OTA end to end:
+
+- `-D GNSS_MOCK` (`src/gnss_mock.cpp`): fake TIME-mode data near the real base (fix_type 5, carr_soln 0, siv ~24, small jitter) and valid RTCM3 at 1 Hz into the broadcaster's ring buffer: 1006 (antenna position), 1029 (text with a sequence number) and 1230 every 5 s, ~150 B/s. The 1029 padding matters: the caster relays a ~30 B/s source only in ~3 s bunches.
+- `-D BENCH_BUILD`: the bench caster list from `secrets.cpp` (a test mountpoint such as `BENCH1`, **never** the production mountpoint: one base per mountpoint) and the bench OTA manifest `firmware/bench/manifest.json`.
+
+Neither flag is in `env:stationary`; with them absent the production image is unchanged. Check the stream with the hand-off tools in `mqtt-monitoring/deploy/swarm/clients/rtk`: `uv run mock_rover.py --mountpoint BENCH1 --duration 120` (expect 0 gaps) and `uv run watch.py`.
 
 ## Measured Accuracy
 
@@ -247,7 +276,7 @@ Sub-centimeter horizontal precision, ~1.3 cm vertical (95%). Vertical error is r
 | Library | Version |
 |---------|---------|
 | [SparkFun u-blox GNSS v3](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3) | >= 3.1.13 |
-| [AsyncMqttClient](https://github.com/marvinroger/async-mqtt-client) | >= 0.9.0 |
+| ESP-IDF `esp_mqtt` | built into Arduino-ESP32 2.x |
 | [Adafruit NeoPixel](https://github.com/adafruit/Adafruit_NeoPixel) | >= 1.12.0 |
 
 ## License

@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-06
+
+Moves MQTT and the base station's NTRIP push to the katatai Swarm (`iot.katatai.com`), both over TLS.
+
+### Added
+- `src/ca_bundle.h`: ISRG Root X1/X2 and Root YE/YR (the hand-off's `ca.pem` without comments), shared by MQTT and NTRIP. Let's Encrypt renewals need no reflash
+- MQTT status topic `mqtt/status/<mode>/<hostname>`: last will `offline` (QoS 1, retained), `online` (QoS 1, retained) on every connect
+- Planned MQTT disconnect (`mqttPlannedDisconnect()`): publishes `offline`, waits for the PUBACK, disconnects cleanly (the broker discards the will) and frees the client. Used before an OTA download and before the health-watchdog restart
+- Stationary: `bool tls` in `NtripCasterConfig`; TLS entries use `WiFiClientSecure` verified against the CA bundle (no `setInsecure()`), connect only after NTP sync. Production secrets push to copmonitoring.com:2101 and iot.katatai.com:2102 (TLS) at the same time
+- `ntripBroadcasterStop()`: closes all caster connections before OTA / planned reboot so the casters free the mountpoints at once
+- `[env:stationary-bench]`: stationary firmware for a bare ESP32-S3 without ZED-F9P. `-D GNSS_MOCK` fakes TIME-mode position data near the real base and emits valid RTCM3 (1006 + 1029 text every second, 1230 every 5 s, CRC-24Q, ~150 B/s) into the broadcaster's ring buffer; `-D BENCH_BUILD` selects a bench-only caster list (test mountpoint) and OTA manifest (`firmware/bench/manifest.json`). Neither flag is in `[env:stationary]`
+- OTA logs internal heap (free / largest block / minimum) at every manifest check and before the download
+
+### Changed
+- MQTT client: AsyncMqttClient (no TLS on ESP32) replaced by ESP-IDF `esp_mqtt`: `mqtts://iot.katatai.com:8883`, user `rtk`, client id = hostname, keepalive 60 s, MQTT 3.1.1 clean session. The client starts only after NTP sync and reconnects by itself; after `Not authorized` it backs off for `MQTT_AUTH_BACKOFF_MS` (5 min). New secrets `MQTT_USER` / `MQTT_PASSWORD`; `MQTT_PORT` is 8883. `mqtt_manager.h` keeps its API and adds `mqttUpdate()`, `mqttPlannedDisconnect()`, `mqttResume()`
+- Metrics are published only once the clock is set (no `timestamp: 0` samples)
+- NTRIP handshake (base and rover): only a first line of `ICY 200` / `HTTP/1.1 200` counts as success; anything else (`ERROR - Bad Password`, `ERROR - Mount Point Taken or Invalid`, a sourcetable, a close without reply) is logged via `logMsg` and retried. `Bad Password` backs off for `NTRIP_AUTH_BACKOFF_MS` (5 min); connect/TLS/DNS failures back off exponentially (5 s, 10 s, 20 s ...) up to `NTRIP_MAX_BACKOFF_MS` (5 min), since each attempt blocks the loop; `Mount Point Taken` keeps the normal 5 s retry
+- Rover NTRIP client: no `Authorization` header when `NTRIP_USER` is empty (iot.katatai.com:2101 needs no login)
+- `config.h` needs the new constants from `config.h.example` (`MQTT_NETWORK_TIMEOUT_MS`, `MQTT_AUTH_BACKOFF_MS`, `MQTT_OFFLINE_ACK_TIMEOUT_MS`, `NTRIP_CONNECT_TIMEOUT_MS`, `NTRIP_TLS_HANDSHAKE_TIMEOUT_S`, `NTRIP_MAX_BACKOFF_MS`, `NTRIP_AUTH_BACKOFF_MS`); `MQTT_RECONNECT_DELAY_MS` is now 10 s
+
+### Fixed
+- NTRIP connect timeouts: `WiFiClient::setTimeout()` takes seconds, so the old `setTimeout(3000)` meant 3000 s. Connects now use an explicit `NTRIP_CONNECT_TIMEOUT_MS` (5 s) and TLS handshakes `NTRIP_TLS_HANDSHAKE_TIMEOUT_S` (10 s)
+- `HEALTH_REBOOT_TIMEOUT_MS` comment and reboot log message now match the configured 15 min
+
+### Removed
+- `marvinroger/AsyncMqttClient` from all environments
+
 ## [0.13.0] - 2026-04-19
 
 ### Added
