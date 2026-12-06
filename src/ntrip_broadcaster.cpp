@@ -79,6 +79,13 @@ static void casterConnect(int idx) {
     logMsg("[NTRIP] Connecting to %s:%d/%s%s", cfg.host, cfg.port, cfg.mountpoint,
            c.tls ? " (TLS)" : "");
     uint32_t t0 = millis();
+    IPAddress ip;
+    if (!WiFi.hostByName(cfg.host, ip)) {   // resolve first: clear log, lwIP caches it
+        logMsg("[NTRIP] DNS lookup for %s failed after %lu ms", cfg.host,
+               (unsigned long)(millis() - t0));
+        scheduleBackoff(c);
+        return;
+    }
     if (!c.client->connect(cfg.host, cfg.port, (int32_t)NTRIP_CONNECT_TIMEOUT_MS)) {
         if (c.tls) {
             char err[80] = "";

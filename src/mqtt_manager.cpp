@@ -55,6 +55,7 @@ static uint32_t _seenDisconnect = 0;
 static uint32_t _seenRefused    = 0;
 static uint32_t _seenTransport  = 0;
 static uint32_t _lastTransportLogMs = 0;
+static bool     _reportedUp     = false;   // last logged state was "Connected"
 
 // ── esp_mqtt task ────────────────────────────────────────────────────────────
 static void onMqttEvent(void* /*arg*/, esp_event_base_t /*base*/, int32_t id, void* data) {
@@ -128,25 +129,32 @@ static void destroyClient() {
     if (_client == nullptr) return;
     if (_started) esp_mqtt_client_stop(_client);
     esp_mqtt_client_destroy(_client);
-    _client    = nullptr;
-    _started   = false;
-    _connected = false;
+    _client     = nullptr;
+    _started    = false;
+    _connected  = false;
+    _reportedUp = false;
 }
 
 static void reportEvents() {
     uint32_t n = _connectCount;
     if (n != _seenConnect) {
         _seenConnect = n;
+        _reportedUp  = true;
         logMsg("[MQTT] Connected to %s as %s (heap free=%u largest=%u)",
                _uri, _clientId,
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     }
 
+    // esp_mqtt also reports DISCONNECTED after every failed connect attempt;
+    // only log the loss of an established session.
     n = _disconnectCount;
     if (n != _seenDisconnect) {
         _seenDisconnect = n;
-        logMsg("[MQTT] Disconnected");
+        if (_reportedUp && !_connected) {
+            _reportedUp = false;
+            logMsg("[MQTT] Disconnected");
+        }
     }
 
     n = _transportErrCount;

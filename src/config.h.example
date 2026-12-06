@@ -29,7 +29,7 @@ constexpr uint32_t NTRIP_TIMEOUT_MS          = 10000UL;  // handshake reply / ro
 constexpr uint32_t NTRIP_RECONNECT_DELAY_MS  = 5000UL;   // normal retry (e.g. "Mount Point Taken")
 constexpr uint32_t NTRIP_CONNECT_TIMEOUT_MS  = 5000UL;   // TCP connect timeout (blocks loop)
 constexpr uint32_t NTRIP_TLS_HANDSHAKE_TIMEOUT_S = 10;   // TLS handshake timeout (blocks loop)
-constexpr uint32_t NTRIP_MAX_BACKOFF_MS      = 60000UL;  // cap for repeated connect failures
+constexpr uint32_t NTRIP_MAX_BACKOFF_MS      = 300000UL; // cap for repeated connect/DNS/TLS failures
 constexpr uint32_t NTRIP_AUTH_BACKOFF_MS     = 300000UL; // after "ERROR - Bad Password"
 
 // WiFi
