@@ -16,14 +16,21 @@ constexpr uint32_t GNSS_I2C_FREQ             = 400000UL;
 // GPS sampling
 constexpr uint32_t GPS_SAMPLE_INTERVAL_MS    = 10000UL;
 
-// MQTT
+// MQTT (ESP-IDF esp_mqtt over TLS; broker/credentials in secrets.cpp)
 constexpr char     MQTT_TOPIC[]              = "mqtt/metrics/v2";
-constexpr uint16_t MQTT_KEEPALIVE            = 60;
-constexpr uint32_t MQTT_RECONNECT_DELAY_MS   = 5000UL;
+constexpr uint16_t MQTT_KEEPALIVE            = 60;       // s; broker publishes the will after ~1.5x
+constexpr uint32_t MQTT_RECONNECT_DELAY_MS   = 10000UL;  // esp_mqtt auto-reconnect interval
+constexpr uint32_t MQTT_NETWORK_TIMEOUT_MS   = 10000UL;  // TCP/TLS/CONNACK timeout per attempt
+constexpr uint32_t MQTT_AUTH_BACKOFF_MS      = 300000UL; // after "Not authorized": retrying won't help
+constexpr uint32_t MQTT_OFFLINE_ACK_TIMEOUT_MS = 3000UL; // planned disconnect: wait for "offline" PUBACK
 
 // NTRIP (shared)
-constexpr uint32_t NTRIP_TIMEOUT_MS          = 10000UL;
-constexpr uint32_t NTRIP_RECONNECT_DELAY_MS  = 5000UL;
+constexpr uint32_t NTRIP_TIMEOUT_MS          = 10000UL;  // handshake reply / rover data timeout
+constexpr uint32_t NTRIP_RECONNECT_DELAY_MS  = 5000UL;   // normal retry (e.g. "Mount Point Taken")
+constexpr uint32_t NTRIP_CONNECT_TIMEOUT_MS  = 5000UL;   // TCP connect timeout (blocks loop)
+constexpr uint32_t NTRIP_TLS_HANDSHAKE_TIMEOUT_S = 10;   // TLS handshake timeout (blocks loop)
+constexpr uint32_t NTRIP_MAX_BACKOFF_MS      = 60000UL;  // cap for repeated connect failures
+constexpr uint32_t NTRIP_AUTH_BACKOFF_MS     = 300000UL; // after "ERROR - Bad Password"
 
 // WiFi
 constexpr uint32_t WIFI_RECONNECT_DELAY_MS   = 3000UL;
@@ -46,7 +53,7 @@ constexpr uint8_t  LED_PIN                   = 48;
 constexpr uint32_t LED_CYCLE_MS              = 5000UL;
 constexpr uint32_t LED_BLINK_ON_MS           = 200UL;
 constexpr uint32_t LED_BLINK_OFF_MS          = 200UL;
-constexpr uint32_t HEALTH_REBOOT_TIMEOUT_MS  = 900000UL;  // reboot after 5 min non-OK
+constexpr uint32_t HEALTH_REBOOT_TIMEOUT_MS  = 900000UL;  // reboot after 15 min non-OK
 
 // JSON metrics buffer
 constexpr size_t   METRICS_BUF_LEN           = 512;
@@ -64,7 +71,12 @@ constexpr uint32_t GPS_ACCEPTABLE_CORR_AGE_MS = 5000UL;
 // OTA firmware update (enabled by -D OTA_ENABLED build flag)
 #ifdef OTA_ENABLED
 constexpr char     OTA_BASE_URL[]             = "https://your-ota-server.example.com";
+#ifdef BENCH_BUILD
+// env:stationary-bench polls its own manifest so bench builds never reach the fleet.
+constexpr char     OTA_MANIFEST_URL[]         = "https://your-ota-server.example.com/firmware/bench/manifest.json";
+#else
 constexpr char     OTA_MANIFEST_URL[]         = "https://your-ota-server.example.com/firmware/manifest.json";
+#endif
 constexpr uint32_t OTA_CHECK_INTERVAL_MS      = 300000UL;  // 5 minutes
 #endif
 
