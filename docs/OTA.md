@@ -28,7 +28,7 @@ constexpr char     OTA_MANIFEST_URL[]    = "https://iot.katatai.com/ota/manifest
 constexpr uint32_t OTA_CHECK_INTERVAL_MS = 300000UL;  // 5 minutes
 ```
 
-The OTA server is `https://iot.katatai.com/ota` (the `ota` service of the katatai Swarm IoT stack, deployed from the `mqtt-monitoring` repo). Until 0.15.0 it was `https://rtk-ota.top/firmware/...`; that server is retired once every device has updated through the new one.
+The OTA server is `https://iot.katatai.com/ota` (the `ota` service of the katatai Swarm IoT stack, deployed from the `mqtt-monitoring` repo). Until 0.15.0 it was `https://rtk-ota.top/firmware/...`, which was decommissioned on 2026-12-07 after the base station updated to 0.15.1 through the new server.
 
 | What | URL |
 |------|-----|
@@ -213,7 +213,7 @@ echo "Next: commit and push to trigger deployment."
 2. Update `CHANGELOG.md` with the new version and changes
 3. Run `./build.sh` from the OTA server repo
 4. Commit the updated `.bin` files and `manifest.json`
-5. Release to `iot.katatai.com` with `mqtt-monitoring/deploy/swarm/deploy.sh ota` (needs `KATATAI_HOST`). While `rtk-ota.top` is still up, a push to `rtk-ota-server` `main` also deploys it there within ~30 s: devices on 0.15.0+ poll only `iot.katatai.com`
+5. Release to `iot.katatai.com` with `mqtt-monitoring/deploy/swarm/deploy.sh ota` (needs `KATATAI_HOST`). Pushing `rtk-ota-server` `main` only keeps the repo in sync; it releases nothing
 6. Within one check interval, devices fetch the new manifest, see a different version, download, verify the MD5, flash, and reboot
 
 ### Testing locally
