@@ -70,12 +70,12 @@ constexpr uint32_t GPS_ACCEPTABLE_CORR_AGE_MS = 5000UL;
 
 // OTA firmware update (enabled by -D OTA_ENABLED build flag)
 #ifdef OTA_ENABLED
-constexpr char     OTA_BASE_URL[]             = "https://your-ota-server.example.com";
+constexpr char     OTA_BASE_URL[]             = "https://your-ota-server.example.com";  // manifest "url"s (/ota/...) are appended
 #ifdef BENCH_BUILD
 // env:stationary-bench polls its own manifest so bench builds never reach the fleet.
-constexpr char     OTA_MANIFEST_URL[]         = "https://your-ota-server.example.com/firmware/bench/manifest.json";
+constexpr char     OTA_MANIFEST_URL[]         = "https://your-ota-server.example.com/ota/bench/manifest.json";
 #else
-constexpr char     OTA_MANIFEST_URL[]         = "https://your-ota-server.example.com/firmware/manifest.json";
+constexpr char     OTA_MANIFEST_URL[]         = "https://your-ota-server.example.com/ota/manifest.json";
 #endif
 constexpr uint32_t OTA_CHECK_INTERVAL_MS      = 300000UL;  // 5 minutes
 #endif

@@ -19,10 +19,25 @@ build_flags = -D MODE_STATIONARY -D OTA_ENABLED
 Set your server URL in `src/config.h`:
 
 ```cpp
-constexpr char     OTA_BASE_URL[]        = "https://your-ota-server.example.com";
-constexpr char     OTA_MANIFEST_URL[]    = "https://your-ota-server.example.com/firmware/manifest.json";
+constexpr char     OTA_BASE_URL[]        = "https://iot.katatai.com";   // manifest "url"s are appended
+#ifdef BENCH_BUILD
+constexpr char     OTA_MANIFEST_URL[]    = "https://iot.katatai.com/ota/bench/manifest.json";
+#else
+constexpr char     OTA_MANIFEST_URL[]    = "https://iot.katatai.com/ota/manifest.json";
+#endif
 constexpr uint32_t OTA_CHECK_INTERVAL_MS = 300000UL;  // 5 minutes
 ```
+
+The OTA server is `https://iot.katatai.com/ota` (the `ota` service of the katatai Swarm IoT stack, deployed from the `mqtt-monitoring` repo). Until 0.15.0 it was `https://rtk-ota.top/firmware/...`; that server is retired once every device has updated through the new one.
+
+| What | URL |
+|------|-----|
+| Production manifest | `https://iot.katatai.com/ota/manifest.json` |
+| Production binaries | `https://iot.katatai.com/ota/stationary.bin`, `/ota/rover.bin` |
+| Bench manifest (`env:stationary-bench`, `BENCH_BUILD`) | `https://iot.katatai.com/ota/bench/manifest.json` |
+| Bench binary | `https://iot.katatai.com/ota/bench/stationary.bin` |
+
+The content still lives in the `rtk-ota-server` repo under `firmware/` (with `/firmware/...` urls). The only way to release it to `iot.katatai.com` is `mqtt-monitoring/deploy/swarm/deploy.sh ota`: it takes the **committed** `firmware/` directory of `rtk-ota-server` (the whole directory, production manifest included), rewrites the manifest urls from `/firmware/` to `/ota/`, checks every url and md5, and rolls the `iot_ota` service.
 
 Set your OTA credentials in `src/secrets.cpp`:
 
@@ -126,7 +141,7 @@ printf 'otauser:%s\n' "$(openssl passwd -apr1 'your_ota_password')"
 }
 ```
 
-The `url` field is a path relative to the server root. The device prepends `OTA_BASE_URL` to form the full download URL. The `version` field is informational (for humans); the device only compares `md5`.
+The `url` field is a path relative to the server root. The device prepends `OTA_BASE_URL` to form the full download URL (on `iot.katatai.com` the deploy rewrites `/firmware/` to `/ota/`). The device updates whenever the manifest `version` **differs** from its own `FW_VERSION` (an older version too); `md5` verifies the download.
 
 ### build.sh
 
@@ -197,9 +212,9 @@ echo "Next: commit and push to trigger deployment."
 1. Make firmware changes in `rtk-rover-and-station`
 2. Update `CHANGELOG.md` with the new version and changes
 3. Run `./build.sh` from the OTA server repo
-4. Commit the updated `.bin` files and `manifest.json`, then push
-5. Your container host rebuilds the Docker image and deploys
-6. Within 5 minutes, devices fetch the new manifest, see the changed MD5, download, verify, flash, and reboot
+4. Commit the updated `.bin` files and `manifest.json`
+5. Release to `iot.katatai.com` with `mqtt-monitoring/deploy/swarm/deploy.sh ota` (needs `KATATAI_HOST`). While `rtk-ota.top` is still up, a push to `rtk-ota-server` `main` also deploys it there within ~30 s: devices on 0.15.0+ poll only `iot.katatai.com`
+6. Within one check interval, devices fetch the new manifest, see a different version, download, verify the MD5, flash, and reboot
 
 ### Testing locally
 
