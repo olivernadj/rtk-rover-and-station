@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-07
+
+Bridge release: moves OTA to the katatai Swarm. No other functional change.
+
+### Changed
+- OTA server moved from `rtk-ota.top` to `https://iot.katatai.com/ota`: `OTA_BASE_URL` = `https://iot.katatai.com`, production manifest `/ota/manifest.json`, bench manifest (`BENCH_BUILD`) `/ota/bench/manifest.json`; manifest `url`s are `/ota/...` paths. New `OTA_USER` / `OTA_PASSWORD` in `secrets.cpp` (sops `OTA_*` in mqtt-monitoring `deploy/swarm/secrets/iot.env`). `config.h` must be updated from `config.h.example`. TLS handling is unchanged (`setInsecure()`, MD5-checked)
+- Releases go to the new server only through mqtt-monitoring `deploy/swarm/deploy.sh ota` (committed rtk-ota-server `firmware/`, `/firmware/` urls rewritten to `/ota/`). `rtk-ota.top` is retired once every device has updated through the new server
+
 ## [0.14.0] - 2026-12-06
 
 Moves MQTT and the base station's NTRIP push to the katatai Swarm (`iot.katatai.com`), both over TLS.
