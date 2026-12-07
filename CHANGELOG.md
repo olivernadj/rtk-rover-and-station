@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-07
+
+Version-only release, published only to `iot.katatai.com/ota`. It proves the base station updates through the new server before `rtk-ota.top` is retired. No functional change.
+
 ## [0.15.0] - 2026-12-07
 
 Bridge release: moves OTA to the katatai Swarm. No other functional change.
