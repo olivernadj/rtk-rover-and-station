@@ -5,6 +5,7 @@
 #include "secrets.h"
 #include "gnss.h"
 #include "wifi_manager.h"
+#include "logger.h"
 #include <SparkFun_u-blox_GNSS_v3.h>
 #include <WiFi.h>
 #include <WiFiClient.h>
@@ -53,68 +54,105 @@ static uint32_t    _reconnectAfter = 0;
 static uint8_t     _rtcmBuf[RTCM_BUF_LEN];
 static uint32_t    _corrCount      = 0;
 
+// Log NTRIP state changes without flooding: repeat the same message at most
+// once a minute (the client retries every NTRIP_RECONNECT_DELAY_MS).
+static void logThrottled(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logThrottled(const char* fmt, ...) {
+    static char     last[LOG_BUF_LEN] = "";
+    static uint32_t lastMs = 0;
+    char buf[LOG_BUF_LEN];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (strcmp(buf, last) == 0 && millis() - lastMs < 60000UL) return;
+    strncpy(last, buf, sizeof(last) - 1);
+    lastMs = millis();
+    logMsg("%s", buf);
+}
+
+static void scheduleRetry() {
+    _client.stop();
+    _state          = NtripState::DISCONNECTED;
+    _reconnectAfter = millis() + NTRIP_RECONNECT_DELAY_MS;
+}
+
 static void startConnect() {
     _client.stop();
-    _client.setTimeout(3000);
-    if (!_client.connect(NTRIP_HOST, NTRIP_PORT)) {
-        _state          = NtripState::DISCONNECTED;
-        _reconnectAfter = millis() + NTRIP_RECONNECT_DELAY_MS;
+    if (!_client.connect(NTRIP_HOST, NTRIP_PORT, (int32_t)NTRIP_CONNECT_TIMEOUT_MS)) {
+        logThrottled("[NTRIP] Connection to %s:%d failed", NTRIP_HOST, NTRIP_PORT);
+        scheduleRetry();
         return;
     }
+    _client.setTimeout(1);   // seconds: bounds readStringUntil() in the handshake
 
-    String credentials = base64Encode(String(NTRIP_USER) + ":" + NTRIP_PASSWORD);
     String request =
         String("GET /") + NTRIP_MOUNTPOINT + " HTTP/1.1\r\n" +
         "Host: " + NTRIP_HOST + "\r\n" +
         "Ntrip-Version: Ntrip/2.0\r\n" +
-        "User-Agent: NTRIP ESP32Client/1.0 (" + WiFi.getHostname() + ")\r\n" +
-        "Authorization: Basic " + credentials + "\r\n\r\n";
+        "User-Agent: NTRIP ESP32Client/1.0 (" + WiFi.getHostname() + ")\r\n";
+    if (NTRIP_USER[0] != '\0') {
+        // Open mountpoints (e.g. iot.katatai.com:2101) need no login.
+        request += "Authorization: Basic " +
+                   base64Encode(String(NTRIP_USER) + ":" + NTRIP_PASSWORD) + "\r\n";
+    }
+    request += "\r\n";
     _client.print(request);
     _state      = NtripState::HANDSHAKING;
     _lastDataMs = millis();
 }
 
+// Only "ICY 200" / "HTTP/1.1 200" means streaming. Anything else (a sourcetable
+// when no base is connected, "ERROR - ...", 401/404) is a failure: log it and
+// retry at the normal rate.
 static void processHandshake() {
     if (!_client.available()) {
-        if (millis() - _lastDataMs > NTRIP_TIMEOUT_MS) {
-            _client.stop();
-            _state          = NtripState::DISCONNECTED;
-            _reconnectAfter = millis() + NTRIP_RECONNECT_DELAY_MS;
+        if (!_client.connected()) {
+            logThrottled("[NTRIP] %s:%d/%s closed without a reply",
+                         NTRIP_HOST, NTRIP_PORT, NTRIP_MOUNTPOINT);
+            scheduleRetry();
+        } else if (millis() - _lastDataMs > NTRIP_TIMEOUT_MS) {
+            logThrottled("[NTRIP] Handshake timeout (no reply in %lu ms)",
+                         (unsigned long)NTRIP_TIMEOUT_MS);
+            scheduleRetry();
         }
         return;
     }
 
-    _client.setTimeout(200);
     String line = _client.readStringUntil('\n');
+    line.trim();
     if (line.startsWith("ICY 200") || line.startsWith("HTTP/1.1 200")) {
         // Drain remaining HTTP headers
         while (_client.available()) {
             String h = _client.readStringUntil('\n');
             if (h == "\r" || h.length() == 0) break;
         }
+        logMsg("[NTRIP] Streaming %s:%d/%s (%s)", NTRIP_HOST, NTRIP_PORT,
+               NTRIP_MOUNTPOINT, line.c_str());
         _state      = NtripState::STREAMING;
         _lastDataMs = millis();
-    } else if (line.indexOf("401") >= 0 || line.indexOf("404") >= 0) {
-        _client.stop();
-        _state          = NtripState::DISCONNECTED;
-        _reconnectAfter = millis() + NTRIP_RECONNECT_DELAY_MS;
-    }
-}
-
-static void processStream() {
-    if (!_client.connected()) {
-        _client.stop();
-        _state          = NtripState::DISCONNECTED;
-        _reconnectAfter = millis() + NTRIP_RECONNECT_DELAY_MS;
         return;
     }
 
+    if (line.startsWith("SOURCETABLE")) {
+        logThrottled("[NTRIP] /%s not available (no base connected?): %s",
+                     NTRIP_MOUNTPOINT, line.c_str());
+    } else {
+        logThrottled("[NTRIP] /%s refused: %s", NTRIP_MOUNTPOINT, line.c_str());
+    }
+    scheduleRetry();
+}
+
+static void processStream() {
     int avail = _client.available();
     if (avail <= 0) {
-        if (millis() - _lastDataMs > NTRIP_TIMEOUT_MS) {
-            _client.stop();
-            _state          = NtripState::DISCONNECTED;
-            _reconnectAfter = millis() + NTRIP_RECONNECT_DELAY_MS;
+        if (!_client.connected()) {
+            logThrottled("[NTRIP] Stream closed by caster");
+            scheduleRetry();
+        } else if (millis() - _lastDataMs > NTRIP_TIMEOUT_MS) {
+            logThrottled("[NTRIP] No data for %lu ms, reconnecting",
+                         (unsigned long)NTRIP_TIMEOUT_MS);
+            scheduleRetry();
         }
         return;
     }
@@ -140,7 +178,7 @@ void ntripUpdate() {
 
     switch (_state) {
         case NtripState::DISCONNECTED:
-            if (millis() >= _reconnectAfter) {
+            if ((int32_t)(millis() - _reconnectAfter) >= 0) {
                 _state = NtripState::CONNECTING;
                 startConnect();
             }

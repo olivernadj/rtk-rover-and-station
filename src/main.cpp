@@ -6,6 +6,7 @@
 #include "mqtt_manager.h"
 #include "logger.h"
 #include "status_led.h"
+#include "clock_sync.h"
 #ifdef OTA_ENABLED
 #include "ota_updater.h"
 #endif
@@ -40,12 +41,6 @@ static NullDisplay _nullDisplay;
 static IDisplay*   display = &_nullDisplay;
 #endif
 #endif
-
-// ── Helpers ──────────────────────────────────────────────────────────────────
-static bool isNtpSynced() {
-    // time() returns seconds since epoch; > 2020-01-01 means NTP has synced.
-    return time(nullptr) > 1577836800UL;
-}
 
 // ── WiFi callbacks ───────────────────────────────────────────────────────────
 static void onWifiConnect() {
@@ -128,9 +123,12 @@ void loop() {
     display->update(gnssGetData());
 #endif
 
+    // 2c. MQTT: start once WiFi + NTP are up, report events, auth back-off
+    mqttUpdate();
+
     // 3. Check NTP sync (latches true; reset on WiFi disconnect)
     if (!_ntpSynced && wifiIsConnected()) {
-        _ntpSynced = isNtpSynced();
+        _ntpSynced = clockIsSet();
     }
 
 #ifdef MODE_STATIONARY
@@ -138,11 +136,12 @@ void loop() {
     gnssSetCorrAge(ntripBroadcasterCorrAgeSec());
 #endif
 
-    // 4. Publish metrics at configured interval
+    // 4. Publish metrics at configured interval. Only with the clock set:
+    //    the exporter stores samples at the payload timestamp (0 = 1970).
     if (now - _lastPublish >= GPS_SAMPLE_INTERVAL_MS) {
         _lastPublish = now;
         const GnssData& data = gnssGetData();
-        if (data.valid && mqttIsConnected()) {
+        if (data.valid && clockIsSet() && mqttIsConnected()) {
             size_t len = metricsFormat(_metricsBuf, sizeof(_metricsBuf), data);
             if (len > 0) {
                 mqttPublish(_metricsBuf);
@@ -175,7 +174,13 @@ void loop() {
 
     // 7. Reboot if status has been non-OK for too long
     if (healthCheckReboot()) {
-        Serial.println("[MAIN] Status non-OK for >1 min — rebooting");
+        logMsg("[MAIN] Status non-OK for >%lu min, rebooting",
+               (unsigned long)(HEALTH_REBOOT_TIMEOUT_MS / 60000UL));
+        // Planned: close the casters and publish "offline" before going down.
+#ifdef MODE_STATIONARY
+        ntripBroadcasterStop();
+#endif
+        mqttPlannedDisconnect();
         Serial.flush();
         ESP.restart();
     }

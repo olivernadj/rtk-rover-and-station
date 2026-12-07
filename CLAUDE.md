@@ -8,7 +8,7 @@ PlatformIO ESP32-S3 firmware for RTK GNSS positioning using a ZED-F9P module. Th
 - **Stationary** — fixed base station, runs survey-in, generates RTCM corrections and pushes them to one or more NTRIP casters simultaneously, and publishes its position via MQTT.
 - **Rover** — mobile unit (excavator), receives NTRIP RTK corrections for cm-level accuracy, supports pluggable display drivers.
 
-Both modes: read ZED-F9P over I2C, connect to WiFi, sync NTP, publish JSON metrics to MQTT, and optionally self-update via OTA.
+Both modes: read ZED-F9P over I2C, connect to WiFi, sync NTP, publish JSON metrics to MQTT over TLS (`iot.katatai.com:8883`), and optionally self-update via OTA.
 
 ## Build Commands
 
@@ -17,6 +17,8 @@ pio run -e stationary             # Build stationary firmware
 pio run -e rover                  # Build rover firmware
 pio run -e stationary -t upload   # Build + flash stationary
 pio run -e rover -t upload        # Build + flash rover
+pio run -e rover-cyd              # Build rover for the CYD board (no PSRAM)
+pio run -e stationary-bench -t upload  # Bench rig: stationary + GNSS mock, bench casters/manifest
 pio device monitor --baud 115200  # Serial monitor
 ```
 
@@ -31,9 +33,11 @@ cp src/secrets.cpp.example src/secrets.cpp
 ```
 `secrets.h` has extern declarations. `secrets.cpp` has the actual values. This split avoids multiple-definition linker errors.
 
-**Stationary secrets** (`#ifdef MODE_STATIONARY`): WiFi credentials, MQTT broker, `NtripCasterConfig NTRIP_CASTERS[]` array (host, port, mountpoint, user, password — add one entry per caster).
+**MQTT secrets** (both modes): `MQTT_HOST` (`iot.katatai.com`, connect by name: SNI routing), `MQTT_PORT` (8883, TLS only), `MQTT_USER` (`rtk`, shared by all units), `MQTT_PASSWORD`.
 
-**Rover secrets** (`#ifdef MODE_ROVER`): WiFi credentials, MQTT broker, single NTRIP caster fields (`NTRIP_HOST`, `NTRIP_PORT`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD`).
+**Stationary secrets** (`#ifdef MODE_STATIONARY`): WiFi credentials, `NtripCasterConfig NTRIP_CASTERS[]` array (host, port, mountpoint, user, password, tls — add one entry per caster). `tls = true` (iot.katatai.com:2102) uses `WiFiClientSecure` + `ca_bundle.h`; an omitted `tls` is false. A `#ifdef BENCH_BUILD` block holds the bench rig's own list (test mountpoint like `BENCH1` only — never the production mountpoint, one base per mountpoint).
+
+**Rover secrets** (`#ifdef MODE_ROVER`): WiFi credentials, single NTRIP caster fields (`NTRIP_HOST`, `NTRIP_PORT`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD`). iot.katatai.com:2101 is plain TCP with no login: empty `NTRIP_USER` = no `Authorization` header.
 
 **OTA secrets** (`#ifdef OTA_ENABLED`): `OTA_USER` and `OTA_PASSWORD` for HTTP Basic Auth against the OTA server.
 
@@ -46,26 +50,28 @@ cp src/config.h.example src/config.h
 
 ## Architecture
 
-The mode is selected at compile time via `build_flags` in `platformio.ini`: `-D MODE_STATIONARY` or `-D MODE_ROVER`. OTA is enabled with `-D OTA_ENABLED`. Mode-specific and OTA code is guarded with `#ifdef` throughout.
+The mode is selected at compile time via `build_flags` in `platformio.ini`: `-D MODE_STATIONARY` or `-D MODE_ROVER`. OTA is enabled with `-D OTA_ENABLED`. Mode-specific and OTA code is guarded with `#ifdef` throughout. `[env:stationary-bench]` adds `-D GNSS_MOCK` (fake GNSS + RTCM, `gnss_mock.cpp`) and `-D BENCH_BUILD` (bench caster list in `secrets.cpp`, bench OTA manifest in `config.h`); these flags must never appear in `[env:stationary]`.
 
 **Design pattern:** Cooperative multitasking inside Arduino's `loop()`. Each module exposes a non-blocking `update()` call. Time-sensitive reconnections use `Ticker` one-shot timers.
 
 **Data flow (both modes):**
-`gnss.cpp` reads ZED-F9P → `metrics.cpp` formats JSON → `mqtt_manager.cpp` publishes to MQTT.
+`gnss.cpp` reads ZED-F9P → `metrics.cpp` formats JSON → `mqtt_manager.cpp` publishes to MQTT (only once the clock is set — the exporter stores samples at the payload timestamp).
 
 **Stationary-only flow:**
-`gnss.cpp` outputs RTCM → `ntrip_broadcaster.cpp` reads RTCM bytes and streams them to all configured NTRIP casters simultaneously, each via its own `WiFiClient` state machine.
+`gnss.cpp` outputs RTCM → `ntrip_broadcaster.cpp` reads RTCM bytes and streams them to all configured NTRIP casters simultaneously, each via its own `WiFiClient*` (plain) or `WiFiClientSecure` (TLS, connects only after NTP) state machine. Handshake: only a first line of `ICY 200` / `HTTP/1.1 200` succeeds; `ERROR - Bad Password` backs off 5 min, `Mount Point Taken` retries every 5 s, connect/DNS/TLS failures back off exponentially to 5 min (each attempt blocks the loop up to `NTRIP_CONNECT_TIMEOUT_MS` + TLS handshake).
 
 **Rover-only flow:**
 `ntrip_client.cpp` fetches RTCM from caster → pushes bytes to ZED-F9P via `gnssGetHandle().pushRawData()` each loop cycle. `gnss.cpp` caches the last RTK-corrected position (when `carr_soln > 0`); `gnssGetData()` returns the cached position with `corr_age` computed as seconds since that fix. Before the first RTK fix, raw data is returned. `display.h` defines an `IDisplay` abstract interface; the default `NullDisplay` no-ops until a concrete driver is added.
 
 **Logging:**
-`logger.h` provides `logMsg()` — a `printf`-style function that writes to both Serial and MQTT (`mqtt/logs/v1`). Controlled by `LOG_SERIAL_ENABLED` / `LOG_MQTT_ENABLED` in `config.h`. Cannot be used in `wifi_manager.cpp` or `mqtt_manager.cpp` (circular dependency). OTA messages after WiFi shutdown must use `Serial` directly.
+`logger.h` provides `logMsg()` — a `printf`-style function that writes to both Serial and MQTT (`mqtt/logs/v<fw>/<mode>/<hostname>`). Controlled by `LOG_SERIAL_ENABLED` / `LOG_MQTT_ENABLED` in `config.h`. Call it from the loop task only: never from the esp_mqtt event handler (it runs in the esp_mqtt task) or from WiFi event / Ticker callbacks (`wifi_manager.cpp` uses `Serial`). `mqtt_manager.cpp` logs only from `mqttUpdate()` / `mqttPlannedDisconnect()`. OTA messages after WiFi shutdown must use `Serial` directly.
+
+**MQTT (`mqtt_manager.cpp`):** ESP-IDF `esp_mqtt` (`<mqtt_client.h>`, IDF 4.4 flat `esp_mqtt_client_config_t`): `mqtts://` with `cert_pem = CA_BUNDLE_PEM`, client id = hostname, keepalive 60, last will `mqtt/status/<mode>/<hostname>` = `offline` (QoS 1, retained); `online` is published from the `MQTT_EVENT_CONNECTED` handler. esp_mqtt runs in its own task and reconnects by itself (`MQTT_RECONNECT_DELAY_MS`). The event handler only updates volatile counters; `mqttUpdate()` (loop) creates/starts the client once WiFi is up and the clock is set, logs events, and on `Not authorized` destroys the client and retries after `MQTT_AUTH_BACKOFF_MS`. Only the loop task creates, stops or destroys the client (`esp_mqtt_client_stop()` cannot be called from the handler). `mqttPlannedDisconnect()` publishes `offline`, waits for its PUBACK, stops (sends DISCONNECT → broker discards the will) and destroys the client; `mqttResume()` undoes it. Call it before any planned restart (OTA, health watchdog). TLS cost: ~40–50 KB internal heap per session.
 
 **OTA flow (when enabled):**
-`ota_updater.cpp` polls the manifest URL every 5 min over HTTPS with Basic Auth → compares version → downloads `.bin` → streams to flash via internal SRAM IO buffer → shuts down WiFi → verifies image → reboots. See [docs/OTA.md](docs/OTA.md) for full setup instructions including the OTA server.
+`ota_updater.cpp` polls the manifest URL every 5 min over HTTPS with Basic Auth (logs internal heap at each check) → compares version → closes NTRIP casters + `mqttPlannedDisconnect()` (publishes `offline`, frees the MQTT TLS session) → downloads `.bin` → streams to flash via internal SRAM IO buffer → shuts down WiFi → verifies image → reboots. On failure it calls `mqttResume()`. See [docs/OTA.md](docs/OTA.md) for full setup instructions including the OTA server.
 
-**Connectivity:** `wifi_manager.cpp` cycles through multiple AP credentials on disconnect. `mqtt_manager.cpp` auto-reconnects when WiFi is available. Both use `Ticker` one-shot timers for reconnection.
+**Connectivity:** `wifi_manager.cpp` cycles through multiple AP credentials on disconnect (`Ticker` one-shot timers). esp_mqtt reconnects on its own once WiFi is back.
 
 **Status LED:** `status_led.cpp` drives the onboard NeoPixel (GPIO 48). Blink burst every 5 s, priority = most severe first:
 - Red 2× = GNSS I2C error
@@ -75,7 +81,9 @@ The mode is selected at compile time via `build_flags` in `platformio.ini`: `-D 
 - Yellow 3× = MQTT down
 - Blue 1× = all OK
 
-**Key config:** I2C pins (SDA=8, SCL=9), GPS sample interval, MQTT topic, NTRIP timeout, LED timing, buffer sizes, and OTA URLs are in `src/config.h`.
+**Health watchdog:** `healthCheckReboot()` restarts the device (after `ntripBroadcasterStop()` + `mqttPlannedDisconnect()`) when the status has been non-OK for `HEALTH_REBOOT_TIMEOUT_MS` (15 min). OTA polls every `OTA_CHECK_INTERVAL_MS` regardless of status, so a broken build (wrong password, unreachable host) can still be replaced over the air.
+
+**Key config:** I2C pins (SDA=8, SCL=9), GPS sample interval, MQTT topic and timing (`MQTT_NETWORK_TIMEOUT_MS`, `MQTT_AUTH_BACKOFF_MS`, `MQTT_OFFLINE_ACK_TIMEOUT_MS`), NTRIP timing (`NTRIP_CONNECT_TIMEOUT_MS`, `NTRIP_TLS_HANDSHAKE_TIMEOUT_S`, `NTRIP_MAX_BACKOFF_MS`, `NTRIP_AUTH_BACKOFF_MS`), LED timing, buffer sizes, and OTA URLs are in `src/config.h`.
 
 ## Versioning
 
@@ -92,15 +100,28 @@ When making changes: update `CHANGELOG.md` first, then build.
 | `src/gnss.h` / `.cpp` | both | ZED-F9P I2C driver; stationary also enables RTCM output + survey-in |
 | `src/metrics.h` / `.cpp` | both | JSON payload formatter (stack buffer, no heap) |
 | `src/wifi_manager.h` / `.cpp` | both | Multi-AP WiFi with Ticker reconnect |
-| `src/mqtt_manager.h` / `.cpp` | both | AsyncMqttClient wrapper with Ticker reconnect |
+| `src/mqtt_manager.h` / `.cpp` | both | ESP-IDF `esp_mqtt` over TLS: status/will, planned disconnect, auth back-off |
+| `src/ca_bundle.h` | both | Root CAs (ISRG X1/X2, Root YE/YR) for MQTT + NTRIP TLS |
+| `src/clock_sync.h` | both | `clockIsSet()`: NTP gate for TLS connects and metrics |
+| `src/gnss_mock.h` / `.cpp` | bench | Fake GNSS data + RTCM3 (1006/1029/1230) generator, only with `-D GNSS_MOCK` |
 | `src/status_led.h` / `.cpp` | both | NeoPixel blink state machine |
-| `src/ntrip_broadcaster.h` / `.cpp` | stationary | Simultaneous multi-caster RTCM broadcaster |
+| `src/ntrip_broadcaster.h` / `.cpp` | stationary | Simultaneous multi-caster RTCM broadcaster (plain TCP or TLS per caster) |
 | `src/ntrip_client.h` / `.cpp` | rover | NTRIP correction client |
 | `src/display.h` | rover | `IDisplay` abstract interface + `NullDisplay` default |
 | `src/logger.h` | both | Header-only dual-backend logging (Serial + MQTT) |
 | `src/ota_updater.h` / `.cpp` | both (opt-in) | Poll-based OTA firmware updater (requires `-D OTA_ENABLED`) |
 | `src/main.cpp` | both | Setup + cooperative loop |
 | `read_version.py` | build | PlatformIO pre-script: injects `FW_VERSION` from `CHANGELOG.md` |
+
+## MQTT Topics
+
+| Topic | QoS | Retain | Payload |
+|---|---|---|---|
+| `mqtt/metrics/v2` | 0 | no | Metrics JSON (below) |
+| `mqtt/logs/v<fw>/<mode>/<hostname>` | 0 | no | `logMsg()` lines |
+| `mqtt/status/<mode>/<hostname>` | 1 | yes | `online` / `offline` (also the last will) |
+
+The broker ACL drops publishes to non-matching topics silently (QoS 1 is still acknowledged): the hostname in the topics must equal the client id. A duplicate client id kicks the first connection — never reuse a production hostname on a bench rig.
 
 ## MQTT Metric Format
 
@@ -141,7 +162,7 @@ Key fields:
 - GNSS: u-blox ZED-F9P connected via I2C (SDA=GPIO 8, SCL=GPIO 9, 400 kHz)
 - Antenna: Multi-band GNSS (L1/L2/L5, GPS/Galileo/GLONASS/BeiDou)
 - RGB LED: onboard NeoPixel on GPIO 48 (status indicator, brightness 32/255)
-- Libraries: SparkFun u-blox GNSS v3 (≥3.1.13), AsyncMqttClient (≥0.9.0), Adafruit NeoPixel (≥1.12.0)
+- Libraries: SparkFun u-blox GNSS v3 (≥3.1.13), Adafruit NeoPixel (≥1.12.0); MQTT uses ESP-IDF `esp_mqtt` built into Arduino-ESP32 2.x
 
 ## Troubleshooting (Lessons Learned)
 
@@ -188,7 +209,7 @@ This was the hardest issue. Multiple things must be correct simultaneously:
 - `Cache_Invalidate_DCache_All()` / `Cache_Invalidate_ICache_All()` before reads — no effect (the issue is in the SPI read command itself, not cache staleness)
 - Direct otadata write to bypass `esp_image_verify()` — the write succeeds and the device reboots, but the bootloader's own DIO reads also have the 32-byte wrap, so it fails verification and rolls back to the previous partition
 
-**Current status (2026-04-08):** OTA is blocked on the DIO SPI flash read bug. The most promising fix is upgrading from Arduino ESP32 v2.x (ESP-IDF 4.4, `espressif32 @ 6.13.0`) to v3.x (ESP-IDF 5.x), which has an updated SPI flash driver. This is a major framework upgrade that may require API changes. USB flashing works perfectly and is the current deployment method.
+**Status update (2026-12):** OTA works on the deployed ESP32-S3-N16R8 base station and on the bench rig (0.12.1 → 0.14.0 → 0.14.1 verified over the air); the notes below are kept as history. **Original status (2026-04-08):** OTA was blocked on the DIO SPI flash read bug. The most promising fix is upgrading from Arduino ESP32 v2.x (ESP-IDF 4.4, `espressif32 @ 6.13.0`) to v3.x (ESP-IDF 5.x), which has an updated SPI flash driver. This is a major framework upgrade that may require API changes. USB flashing works perfectly and is the current deployment method.
 
 **Board configuration:** A custom board definition `boards/esp32-s3-devkitc-1-n16r8.json` is used with `memory_type: dio_qspi` and `flash_size: 16MB`. This matches the actual hardware better than the stock `esp32-s3-devkitc-1` (which assumes 8MB/no PSRAM), though it does not fix the DIO read bug.
 

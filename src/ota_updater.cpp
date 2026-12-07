@@ -5,6 +5,9 @@
 #include "wifi_manager.h"
 #include "mqtt_manager.h"
 #include "logger.h"
+#ifdef MODE_STATIONARY
+#include "ntrip_broadcaster.h"
+#endif
 #ifdef MODE_ROVER
 #include "ntrip_client.h"
 #endif
@@ -20,6 +23,13 @@ static uint32_t _lastCheck = 0;
 static uint8_t  _failCount = 0;
 static String   _lastFailedMd5;
 static const uint8_t OTA_MAX_RETRIES = 3;
+
+static void logHeap(const char* when) {
+    logMsg("[OTA] Heap %s: free=%u largest=%u min=%u", when,
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
 
 // Fetch manifest JSON, extract md5 and url for our mode.
 // Returns true if a new firmware is available (md5 differs from running).
@@ -92,6 +102,7 @@ static bool checkManifest(String& outUrl, String& outMd5) {
 
 static bool performOta(const String& url, const String& expectedMd5) {
     String fullUrl = String(OTA_BASE_URL) + url;
+    logHeap("before download");
     logMsg("[OTA] Downloading %s", fullUrl.c_str());
 
     WiFiClientSecure client;
@@ -227,7 +238,8 @@ void otaUpdate() {
     if (now - _lastCheck < OTA_CHECK_INTERVAL_MS) return;
     _lastCheck = now;
 
-    logMsg("[OTA] Checking for update...");
+    // Runs with the MQTT (and NTRIP) TLS sessions up: log heap headroom.
+    logHeap("at manifest check");
 
     String url, md5;
     if (!checkManifest(url, md5)) {
@@ -247,11 +259,17 @@ void otaUpdate() {
     }
 
     logMsg("[OTA] Stopping network services before flash...");
-    mqttOnWifiDisconnect();
+    // Planned disconnect: casters closed, "offline" published, MQTT stopped
+    // and freed. Frees the TLS sessions' heap for the download and keeps
+    // esp_mqtt from reconnecting while OTA tears WiFi down.
+#ifdef MODE_STATIONARY
+    ntripBroadcasterStop();
+#endif
 #ifdef MODE_ROVER
     ntripOnWifiDisconnect();
 #endif
-    delay(100);  // Let async TCP task settle
+    mqttPlannedDisconnect();
+    delay(100);
 
     if (performOta(url, md5)) {
         Serial.println("[OTA] Rebooting in 2 seconds...");
@@ -260,6 +278,9 @@ void otaUpdate() {
     } else {
         _failCount++;
         _lastFailedMd5 = md5;
+        // Bring MQTT back (mqttUpdate restarts it once WiFi is up again);
+        // the NTRIP state machines reconnect on their own.
+        mqttResume();
         logMsg("[OTA] Failure %d/%d", _failCount, OTA_MAX_RETRIES);
     }
 }

@@ -3,6 +3,9 @@
 #include "logger.h"
 #include <Wire.h>
 #include <SparkFun_u-blox_GNSS_v3.h>
+#ifdef GNSS_MOCK
+#include "gnss_mock.h"
+#endif
 
 // ── RTCM ring buffer for stationary mode ────────────────────────────────────
 #ifdef MODE_STATIONARY
@@ -19,6 +22,16 @@ void DevUBLOXGNSS::processRTCM(uint8_t incoming) {
         _rtcmHead = nextHead;
     }
 }
+#ifdef GNSS_MOCK
+// The bench mock feeds the same ring buffer the broadcaster reads.
+static void mockRtcmPush(uint8_t b) {
+    size_t nextHead = (_rtcmHead + 1) % RTCM_RING_SIZE;
+    if (nextHead != _rtcmTail) {
+        _rtcmRing[_rtcmHead] = b;
+        _rtcmHead = nextHead;
+    }
+}
+#endif
 #endif
 
 static SFE_UBLOX_GNSS _gnss;
@@ -35,6 +48,11 @@ static bool      _corrPushInit     = false;     // true after first push
 #endif
 
 bool gnssInit() {
+#ifdef GNSS_MOCK
+    logMsg("[GNSS] MOCK mode (bench build): no ZED-F9P, fake TIME-mode data + RTCM 1006/1029/1230");
+    _error = false;
+    return true;
+#endif
     Wire.begin(GNSS_SDA_PIN, GNSS_SCL_PIN);
     Wire.setClock(GNSS_I2C_FREQ);
 
@@ -95,6 +113,10 @@ bool gnssInit() {
 }
 
 void gnssUpdate() {
+#ifdef GNSS_MOCK
+    gnssMockUpdate(_data);
+    return;
+#endif
     if (_error) return;
 
     if (_gnss.getPVT()) {
@@ -153,7 +175,11 @@ SFE_UBLOX_GNSS& gnssGetHandle() { return _gnss; }
 #ifdef MODE_STATIONARY
 size_t gnssReadRtcm(uint8_t* buf, size_t maxLen) {
     if (_error || maxLen == 0) return 0;
+#ifdef GNSS_MOCK
+    gnssMockRtcm(mockRtcmPush);
+#else
     _gnss.checkUblox(); // Pull data from I2C; triggers processRTCM callback
+#endif
     size_t count = 0;
     while (count < maxLen && _rtcmTail != _rtcmHead) {
         buf[count++] = _rtcmRing[_rtcmTail];
