@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-08
+
+First over-the-air update of the field CYD. The base station only picks up the version.
+
+### Changed
+- CYD: the header clock and the boot screen `Time` line show local time (`LOCAL_TZ` in `config.h`, POSIX TZ string, default `CET-1CEST,M3.5.0,M10.5.0/3`; DST is automatic). The boot line names the zone (`CET` / `CEST`). Metrics, logs and RTCM stay UTC. New `config.h` constant: add `LOCAL_TZ` to local copies
+
 ## [0.16.0] - 2026-12-08
 
 Rover release for the field CYD (USB-flashed once, then updated over the air): OTA on both rovers, 4 Hz navigation, an accuracy gate in front of the HUD and a Linux-style boot screen. The base station only picks up the version (it keeps 1 Hz, 5-minute OTA polling and its watchdog rules).

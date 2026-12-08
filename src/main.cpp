@@ -74,7 +74,11 @@ static void roverBootOta() {
 
 // ── WiFi callbacks ───────────────────────────────────────────────────────────
 static void onWifiConnect() {
+#ifdef BOARD_CYD
+    configTzTime(LOCAL_TZ, NTP_SERVER);   // local time on the display; time() stays UTC epoch
+#else
     configTime(NTP_GMT_OFFSET_SEC, NTP_DAYLIGHT_OFFSET, NTP_SERVER);
+#endif
     mqttOnWifiConnect();
 }
 
