@@ -72,7 +72,7 @@ constexpr uint32_t GPS_ACCEPTABLE_CORR_AGE_MS = 5000UL;
 constexpr uint8_t  ROVER_NAV_RATE_HZ          = 4;
 constexpr uint32_t ACC_GATE_H_MM              = 20;       // hAcc estimate <= 2.0 cm
 constexpr uint32_t ACC_GATE_V_MM              = 30;       // vAcc estimate <= 3.0 cm
-constexpr float    ACC_GATE_CORR_AGE_S        = 5.0f;     // correction age < 5 s
+constexpr float    ACC_GATE_CORR_AGE_S        = 10.0f;    // correction age < 10 s (5 s tripped on hotspot jitter while RTK stayed fixed)
 constexpr uint32_t ACC_GATE_HOLD_MS           = 2000UL;   // conditions held continuously
 constexpr uint32_t ACC_GATE_GNSS_STALE_MS     = 2000UL;   // no new PVT for this long = no data
 constexpr uint8_t  LIVE_AVG_SAMPLES           = 2;        // live readout: last 2 positions (0.5 s)

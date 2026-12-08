@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-08
+
+Rover accuracy gate tuning. The base station only picks up the version.
+
+### Changed
+- Rover accuracy gate: correction age limit raised from 5 s to 10 s (`ACC_GATE_CORR_AGE_S` in `config.h`; update local copies). In the field the 5 s limit raised `NOT ACCURATE · CORRECTIONS 5 s` about every 4–5 minutes. The phone hotspot delivers corrections in bursts with gaps of a few seconds, while the ZED-F9P stayed RTK fixed throughout. A laptop NTRIP client on the same mountpoint saw no gaps
+
 ## [0.16.1] - 2026-12-08
 
 First over-the-air update of the field CYD. The base station only picks up the version.
