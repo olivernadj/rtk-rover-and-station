@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CYD rover boot screen drafts (0.16.0)</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&amp;family=Inter:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;padding:32px;background:#121315;color:#E6E7E9;font-family:Inter,system-ui,sans-serif}
+h1{margin:0 0 8px;font-size:28px}
+.sub{margin:0 0 32px;color:#A9ADB3}
+main{display:flex;flex-wrap:wrap;gap:40px}
+h2{margin:0 0 12px;font-size:18px;font-weight:500}
+</style>
+</head>
+<body>
+<h1>CYD rover boot screen drafts</h1>
+<p class="sub">320×240 screen shown at 2×. The font is a stand-in for TFT_eSPI's 6×8 GLCD font. Hotspot name, device ID and port are placeholders. Spec: handoff-0.16.0.md.</p>
+<main>
+<section>
+<h2>1 · Booting, waiting for RTK fixed</h2>
+<div style="width: 704px; height: 624px; box-sizing: border-box; padding: 32px 32px 24px; background: #1D1F22; display: flex; flex-direction: column; gap: 20px; font-family: Inter, system-ui, sans-serif">
+<div style="width: 640px; height: 480px; box-sizing: border-box; padding: 10px 12px; background: #000000; color: #C8C8C8; font-family: 'IBM Plex Mono', monospace; font-size: 18px; line-height: 16px; overflow: hidden; outline: 2px solid #33363B">
+<div style="white-space: pre; height: 16px; color: #FFFFFF; font-weight: 600">RTK Rover 0.16.0 · esp32-A1B2C3 · CYD</div>
+<div style="height: 2px; margin: 6px 0 8px; background: #4A4A4A"></div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> GNSS         ZED-F9P on I2C, 4 Hz</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> WiFi         Hotspot-5G  -58 dBm</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> Time         2026-12-08 07:42:13 UTC</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> Update       0.16.0 is current</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> MQTT         iot.katatai.com</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> NTRIP        iot.katatai.com:2101  1.1 KB/s</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> Satellites   26 in view, 3D fix</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> RTK float    after 14 s</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3CC8E6">[ .. ]</span> RTK fixed    hAcc 1.8 cm  vAcc 3.9 cm  /</div>
+<div style="white-space: pre; height: 16px"></div>
+<div style="white-space: pre; height: 16px">       waiting for vAcc &lt;= 3.0 cm         <span style="color:#FFFFFF">00:31</span></div>
+</div>
+<p style="margin: 0; font-size: 15px; line-height: 20px; color: #C9CCD1">Booting. Every stage passed; the last line updates in place until the fix meets the accuracy gate (RTK fixed, hAcc ≤ 2 cm, vAcc ≤ 3 cm, corrections &lt; 5 s old, held 2 s). Then the main screen appears.</p>
+</div>
+</section>
+<section>
+<h2>2 · Update found</h2>
+<div style="width: 704px; height: 624px; box-sizing: border-box; padding: 32px 32px 24px; background: #1D1F22; display: flex; flex-direction: column; gap: 20px; font-family: Inter, system-ui, sans-serif">
+<div style="width: 640px; height: 480px; box-sizing: border-box; padding: 10px 12px; background: #000000; color: #C8C8C8; font-family: 'IBM Plex Mono', monospace; font-size: 18px; line-height: 16px; overflow: hidden; outline: 2px solid #33363B">
+<div style="white-space: pre; height: 16px; color: #FFFFFF; font-weight: 600">RTK Rover 0.16.0 · esp32-A1B2C3 · CYD</div>
+<div style="height: 2px; margin: 6px 0 8px; background: #4A4A4A"></div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> GNSS         ZED-F9P on I2C, 4 Hz</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> WiFi         Hotspot-5G  -58 dBm</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> Time         2026-12-08 07:42:13 UTC</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3CC8E6">[ .. ]</span> Update       0.16.0 -&gt; 0.17.0</div>
+<div style="white-space: pre; height: 16px">                    <span style="color:#3CC8E6">################</span><span style="color:#3A3A3A">----------</span>  61 %</div>
+<div style="white-space: pre; height: 16px">                    672 KB of 1102 KB</div>
+<div style="white-space: pre; height: 16px"></div>
+<div style="white-space: pre; height: 16px">                    <span style="color:#F2C230; font-weight:600">DO NOT POWER OFF</span></div>
+</div>
+<p style="margin: 0; font-size: 15px; line-height: 20px; color: #C9CCD1">Update found during boot. Download, flash and verify take about 30–60 s, then the rover reboots and this screen starts again on the new version.</p>
+</div>
+</section>
+<section>
+<h2>3 · Something fails</h2>
+<div style="width: 704px; height: 624px; box-sizing: border-box; padding: 32px 32px 24px; background: #1D1F22; display: flex; flex-direction: column; gap: 20px; font-family: Inter, system-ui, sans-serif">
+<div style="width: 640px; height: 480px; box-sizing: border-box; padding: 10px 12px; background: #000000; color: #C8C8C8; font-family: 'IBM Plex Mono', monospace; font-size: 18px; line-height: 16px; overflow: hidden; outline: 2px solid #33363B">
+<div style="white-space: pre; height: 16px; color: #FFFFFF; font-weight: 600">RTK Rover 0.16.0 · esp32-A1B2C3 · CYD</div>
+<div style="height: 2px; margin: 6px 0 8px; background: #4A4A4A"></div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> GNSS         ZED-F9P on I2C, 4 Hz</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> WiFi         Hotspot-5G  -58 dBm</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> Time         2026-12-08 07:42:13 UTC</div>
+<div style="white-space: pre; height: 16px"><span style="color:#8A8A8A">[SKIP]</span> Update       server unreachable</div>
+<div style="white-space: pre; height: 16px"><span style="color:#F2C230">[WARN]</span> MQTT         not connected, continuing</div>
+<div style="white-space: pre; height: 16px"><span style="color:#FF5A5A">[FAIL]</span> NTRIP        Bad Password, retry in 5 min</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3BD16F">[ OK ]</span> Satellites   26 in view, 3D fix</div>
+<div style="white-space: pre; height: 16px"><span style="color:#3CC8E6">[ .. ]</span> RTK fixed    no corrections, cannot fix</div>
+</div>
+<p style="margin: 0; font-size: 15px; line-height: 20px; color: #C9CCD1">Failures. Update and MQTT never block the boot ([SKIP] / [WARN]). NTRIP is required: without corrections there is no RTK fix, so the main screen stays hidden.</p>
+</div>
+</section>
+</main>
+</body>
+</html>
