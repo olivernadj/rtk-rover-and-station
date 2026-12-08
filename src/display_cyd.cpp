@@ -242,7 +242,7 @@ void CydDisplay::drawHeader() {
     frame.drawString("NTRIP", 176, 1);
 
     frame.setTextDatum(TR_DATUM);
-    frame.drawString(_state.time_utc, W - 6, 1);
+    frame.drawString(_state.time_local, W - 6, 1);
 }
 
 void CydDisplay::drawPresetPill() {
@@ -660,9 +660,9 @@ void CydDisplay::renderBoot() {
     // 2 Time (needed only for OTA/MQTT TLS; never holds the main screen)
     if (clockOk) {
         time_t t = time(nullptr);
-        struct tm tm_utc;
-        gmtime_r(&t, &tm_utc);
-        strftime(v, sizeof(v), "%Y-%m-%d %H:%M:%S UTC", &tm_utc);
+        struct tm tm_local;
+        localtime_r(&t, &tm_local);
+        strftime(v, sizeof(v), "%Y-%m-%d %H:%M:%S %Z", &tm_local);
         drawStage(2, Tag::Ok, "Time", v);
     } else {
         drawStage(2, Tag::Wait, "Time", wifiUp ? "waiting for NTP" : "waiting for WiFi");
@@ -862,7 +862,7 @@ void CydDisplay::init() {
     _state.selected = 0;
     strncpy(_state.wifi_ssid, "--", sizeof(_state.wifi_ssid));
     _state.wifi_rssi = -100;
-    strncpy(_state.time_utc, "--:--:--", sizeof(_state.time_utc));
+    strncpy(_state.time_local, "--:--:--", sizeof(_state.time_local));
 
     _prefs.begin(NVS_NAMESPACE, /*readOnly=*/false);
     loadPresetsFromNvs();
@@ -897,7 +897,7 @@ void CydDisplay::init() {
     strncpy(_state.wifi_ssid, "ZTE_9F2A", sizeof(_state.wifi_ssid));
     _state.wifi_rssi = -58;
     _state.ntrip_ok  = true;
-    strncpy(_state.time_utc, "10:34:52", sizeof(_state.time_utc));
+    strncpy(_state.time_local, "10:34:52", sizeof(_state.time_local));
 #endif
 }
 
@@ -1002,14 +1002,14 @@ void CydDisplay::update(const GnssData& data) {
     // the status LED: live correction age)
     _state.ntrip_ok = ntripIsConnected() && g.corrAgeS < 60.0f;
 
-    // UTC clock from NTP-synced system time
+    // Local clock (LOCAL_TZ) from NTP-synced system time
     time_t t = time(nullptr);
     if (t > 1577836800UL) {   // > 2020-01-01 means NTP has synced
-        struct tm tm_utc;
-        gmtime_r(&t, &tm_utc);
-        strftime(_state.time_utc, sizeof(_state.time_utc), "%H:%M:%S", &tm_utc);
+        struct tm tm_local;
+        localtime_r(&t, &tm_local);
+        strftime(_state.time_local, sizeof(_state.time_local), "%H:%M:%S", &tm_local);
     } else {
-        strncpy(_state.time_utc, "--:--:--", sizeof(_state.time_utc));
+        strncpy(_state.time_local, "--:--:--", sizeof(_state.time_local));
     }
 #endif
 

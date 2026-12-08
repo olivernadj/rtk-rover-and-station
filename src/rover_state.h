@@ -33,7 +33,7 @@ struct RoverState {
     char    wifi_ssid[32];
     int     wifi_rssi;
     bool    ntrip_ok;
-    char    time_utc[9];      // "HH:MM:SS\0"
+    char    time_local[9];    // "HH:MM:SS\0", local time (LOCAL_TZ)
 };
 
 #endif

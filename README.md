@@ -210,7 +210,7 @@ The HUD appears when the **accuracy gate** has held for 2 s (`ACC_GATE_*` in `co
 
 ### HUD layout
 
-- **Header** -- WiFi bars + SSID + RSSI, NTRIP status dot (green when corrections are flowing), UTC clock
+- **Header** -- WiFi bars + SSID + RSSI, NTRIP status dot (green when corrections are flowing), local clock (`LOCAL_TZ` in `config.h`)
 - **Pill (`A/B/C/D`)** -- background color encodes RTCM correction freshness: green <5 s, amber <15 s, red beyond
 - **Target + current cells** -- selected preset's saved coords next to the live rover coords
 - **Hero `↔/↕` band** -- horizontal + vertical distance from the rover to the selected preset, from the average of the last 2 positions (0.5 s at 4 Hz, one sample per new position). `↕` is signed: positive = rover above the reference, negative = below
