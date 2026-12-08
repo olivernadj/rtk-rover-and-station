@@ -64,6 +64,17 @@ constexpr size_t   RTCM_BUF_LEN              = 512;
 // Rover: max age of last RTCM push for caching an RTK-corrected position
 constexpr uint32_t GPS_ACCEPTABLE_CORR_AGE_MS = 5000UL;
 
+// Rover: navigation rate and accuracy gate (the HUD shows positions only while
+// all gate conditions have held for ACC_GATE_HOLD_MS). The base stays at 1 Hz.
+constexpr uint8_t  ROVER_NAV_RATE_HZ          = 4;
+constexpr uint32_t ACC_GATE_H_MM              = 20;       // hAcc estimate <= 2.0 cm
+constexpr uint32_t ACC_GATE_V_MM              = 30;       // vAcc estimate <= 3.0 cm
+constexpr float    ACC_GATE_CORR_AGE_S        = 5.0f;     // correction age < 5 s
+constexpr uint32_t ACC_GATE_HOLD_MS           = 2000UL;   // conditions held continuously
+constexpr uint32_t ACC_GATE_GNSS_STALE_MS     = 2000UL;   // no new PVT for this long = no data
+constexpr uint8_t  LIVE_AVG_SAMPLES           = 2;        // live readout: last 2 positions (0.5 s)
+constexpr uint32_t PRESET_AVG_WINDOW_MS       = 10000UL;  // preset save: average of the last 10 s
+
 // Logging backends (1 = enabled, 0 = disabled)
 #define LOG_SERIAL_ENABLED  1
 #define LOG_MQTT_ENABLED    1
@@ -77,7 +88,7 @@ constexpr char     OTA_MANIFEST_URL[]         = "https://your-ota-server.example
 #else
 constexpr char     OTA_MANIFEST_URL[]         = "https://your-ota-server.example.com/ota/manifest.json";
 #endif
-constexpr uint32_t OTA_CHECK_INTERVAL_MS      = 300000UL;  // 5 minutes
+constexpr uint32_t OTA_CHECK_INTERVAL_MS      = 300000UL;  // 5 minutes (stationary only; the rover checks once per boot)
 #endif
 
 // ── Stationary base station position ─────────────────────────────────────────
