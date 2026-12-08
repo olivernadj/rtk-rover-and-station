@@ -45,6 +45,9 @@ static bool      _cacheValid       = false;
 static uint32_t  _cacheTimestampMs = 0;
 static uint32_t  _corrPushMs       = 0;         // last pushRawData timestamp
 static bool      _corrPushInit     = false;     // true after first push
+static uint32_t  _liveMs           = 0;         // millis() of the last new NAV-PVT
+static bool      _liveInit         = false;     // true after the first NAV-PVT
+static uint8_t   _corrAgeIdx       = 0;         // NAV-PVT flags3.lastCorrectionAge (0 = n/a)
 #endif
 
 bool gnssInit() {
@@ -63,12 +66,21 @@ bool gnssInit() {
 
     // UBX+RTCM3 alone is not valid; must enable all three (per SparkFun docs)
     _gnss.setI2COutput(COM_TYPE_UBX | COM_TYPE_NMEA | COM_TYPE_RTCM3);
+#ifdef MODE_ROVER
+    // Rover: 4 Hz live readout. The base stays at 1 Hz (its RTCM output
+    // follows the navigation rate).
+    bool rateOk = _gnss.setNavigationFrequency(ROVER_NAV_RATE_HZ);
+    logMsg("[GNSS] Navigation rate %u Hz: %s", (unsigned)ROVER_NAV_RATE_HZ,
+           rateOk ? "OK" : "FAILED");
+#else
     _gnss.setNavigationFrequency(1);        // 1 Hz matches GPS_SAMPLE_INTERVAL_MS
+#endif
     _gnss.setAutoPVT(true);                 // push PVT automatically; getPVT() is non-blocking
     _gnss.setAutoHPPOSLLH(true);            // enable NAV-HPPOSLLH for high-res lat/lon
 
-#ifdef MODE_STATIONARY
-    // Disable NMEA on I2C (we only needed it enabled for the port protocol)
+    // Disable NMEA on I2C (we only needed it enabled for the port protocol).
+    // Both modes: nothing reads NMEA, and at the rover's 4 Hz it would flood
+    // every I2C read in the loop.
     bool ok = _gnss.newCfgValset(VAL_LAYER_RAM);
     ok &= _gnss.addCfgValset(UBLOX_CFG_MSGOUT_NMEA_ID_GLL_I2C, 0);
     ok &= _gnss.addCfgValset(UBLOX_CFG_MSGOUT_NMEA_ID_GSA_I2C, 0);
@@ -81,6 +93,7 @@ bool gnssInit() {
     ok &= _gnss.sendCfgValset();
     logMsg("[GNSS] NMEA disable: %s", ok ? "OK" : "FAILED");
 
+#ifdef MODE_STATIONARY
     // Enable RTCM messages in a single batched valset
     ok = _gnss.newCfgValset(VAL_LAYER_RAM);
     ok &= _gnss.addCfgValset(UBLOX_CFG_MSGOUT_RTCM_3X_TYPE1005_I2C, 1);
@@ -137,6 +150,15 @@ void gnssUpdate() {
         };
         uint8_t ageIdx = _gnss.packetUBXNAVPVT->data.flags3.bits.lastCorrectionAge;
         _data.corr_age = (ageIdx < 13) ? ageToSec[ageIdx] : 0xFFFF;
+        _corrAgeIdx    = ageIdx;
+
+        // Live-solution fields for the accuracy gate. Read straight from the
+        // NAV-PVT packet that getPVT() just reported (no extra I2C traffic).
+        _data.itow  = _gnss.packetUBXNAVPVT->data.iTOW;
+        _data.h_acc = _gnss.packetUBXNAVPVT->data.hAcc;
+        _data.v_acc = _gnss.packetUBXNAVPVT->data.vAcc;
+        _liveMs     = millis();
+        _liveInit   = true;
 
         // Cache position only when RTK-corrected AND corrections were pushed
         // recently enough (within GPS_ACCEPTABLE_CORR_AGE_MS).
@@ -166,6 +188,27 @@ const GnssData& gnssGetData() {
 void gnssNotifyCorrPush() {
     _corrPushMs = millis();
     _corrPushInit  = true;
+}
+
+const GnssData& gnssGetLiveData() { return _data; }
+
+uint32_t gnssLiveAgeMs() {
+    return _liveInit ? (millis() - _liveMs) : UINT32_MAX;
+}
+
+float gnssCorrAgeS() {
+    if (!_corrPushInit) return 1e6f;
+    float age = (millis() - _corrPushMs) / 1000.0f;
+    // The module's own age of the corrections it used, as the LOWER bound of
+    // its range (index 1 = 0-1 s, 2 = 1-2 s, 3 = 2-5 s, 4 = 5-10 s ...);
+    // index 0 means "not available" and is ignored (older firmware).
+    static const float idxToMinSec[] = {
+        0, 0, 1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120
+    };
+    uint8_t idx = _corrAgeIdx;
+    if (idx >= 13) return 1e6f;
+    if (idx > 0 && idxToMinSec[idx] > age) age = idxToMinSec[idx];
+    return age;
 }
 #endif
 void            gnssSetCorrAge(uint16_t seconds) { _data.corr_age = seconds; }

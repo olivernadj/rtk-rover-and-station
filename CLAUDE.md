@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 PlatformIO ESP32-S3 firmware for RTK GNSS positioning using a ZED-F9P module. The device operates in two modes:
 - **Stationary** — fixed base station, runs survey-in, generates RTCM corrections and pushes them to one or more NTRIP casters simultaneously, and publishes its position via MQTT.
-- **Rover** — mobile unit (excavator), receives NTRIP RTK corrections for cm-level accuracy, supports pluggable display drivers.
+- **Rover** — mobile unit (excavator), receives NTRIP RTK corrections for cm-level accuracy at 4 Hz, supports pluggable display drivers. The field rover is the CYD (`env:rover-cyd`, touchscreen HUD with boot screen and accuracy gate); the ESP32-S3 rover (`env:rover`) is built and published but has no display and no hardware yet.
 
 Both modes: read ZED-F9P over I2C, connect to WiFi, sync NTP, publish JSON metrics to MQTT over TLS (`iot.katatai.com:8883`), and optionally self-update via OTA.
 
@@ -17,7 +17,7 @@ pio run -e stationary             # Build stationary firmware
 pio run -e rover                  # Build rover firmware
 pio run -e stationary -t upload   # Build + flash stationary
 pio run -e rover -t upload        # Build + flash rover
-pio run -e rover-cyd              # Build rover for the CYD board (no PSRAM)
+pio run -e rover-cyd              # Build rover for the CYD board (no PSRAM, min_spiffs partitions)
 pio run -e stationary-bench -t upload  # Bench rig: stationary + GNSS mock, bench casters/manifest
 pio device monitor --baud 115200  # Serial monitor
 ```
@@ -39,7 +39,7 @@ cp src/secrets.cpp.example src/secrets.cpp
 
 **Rover secrets** (`#ifdef MODE_ROVER`): WiFi credentials, single NTRIP caster fields (`NTRIP_HOST`, `NTRIP_PORT`, `NTRIP_MOUNTPOINT`, `NTRIP_USER`, `NTRIP_PASSWORD`). iot.katatai.com:2101 is plain TCP with no login: empty `NTRIP_USER` = no `Authorization` header.
 
-**OTA secrets** (`#ifdef OTA_ENABLED`): `OTA_USER` and `OTA_PASSWORD` for HTTP Basic Auth against the OTA server.
+**OTA secrets** (`#ifdef OTA_ENABLED`, all four envs since 0.16.0): `OTA_USER` and `OTA_PASSWORD` for HTTP Basic Auth against the OTA server.
 
 ### Config
 
@@ -50,7 +50,7 @@ cp src/config.h.example src/config.h
 
 ## Architecture
 
-The mode is selected at compile time via `build_flags` in `platformio.ini`: `-D MODE_STATIONARY` or `-D MODE_ROVER`. OTA is enabled with `-D OTA_ENABLED`. Mode-specific and OTA code is guarded with `#ifdef` throughout. `[env:stationary-bench]` adds `-D GNSS_MOCK` (fake GNSS + RTCM, `gnss_mock.cpp`) and `-D BENCH_BUILD` (bench caster list in `secrets.cpp`, bench OTA manifest in `config.h`); these flags must never appear in `[env:stationary]`.
+The mode is selected at compile time via `build_flags` in `platformio.ini`: `-D MODE_STATIONARY` or `-D MODE_ROVER`. OTA is enabled with `-D OTA_ENABLED` (all envs). `-D BOARD_CYD` selects the CYD board (pins, display, manifest key `rover-cyd`). Mode-specific and OTA code is guarded with `#ifdef` throughout. `[env:stationary-bench]` adds `-D GNSS_MOCK` (fake GNSS + RTCM, `gnss_mock.cpp`) and `-D BENCH_BUILD` (bench caster list in `secrets.cpp`, bench OTA manifest in `config.h`); these flags must never appear in `[env:stationary]`.
 
 **Design pattern:** Cooperative multitasking inside Arduino's `loop()`. Each module exposes a non-blocking `update()` call. Time-sensitive reconnections use `Ticker` one-shot timers.
 
@@ -61,7 +61,9 @@ The mode is selected at compile time via `build_flags` in `platformio.ini`: `-D 
 `gnss.cpp` outputs RTCM → `ntrip_broadcaster.cpp` reads RTCM bytes and streams them to all configured NTRIP casters simultaneously, each via its own `WiFiClient*` (plain) or `WiFiClientSecure` (TLS, connects only after NTP) state machine. Handshake: only a first line of `ICY 200` / `HTTP/1.1 200` succeeds; `ERROR - Bad Password` backs off 5 min, `Mount Point Taken` retries every 5 s, connect/DNS/TLS failures back off exponentially to 5 min (each attempt blocks the loop up to `NTRIP_CONNECT_TIMEOUT_MS` + TLS handshake).
 
 **Rover-only flow:**
-`ntrip_client.cpp` fetches RTCM from caster → pushes bytes to ZED-F9P via `gnssGetHandle().pushRawData()` each loop cycle. `gnss.cpp` caches the last RTK-corrected position (when `carr_soln > 0`); `gnssGetData()` returns the cached position with `corr_age` computed as seconds since that fix. Before the first RTK fix, raw data is returned. `display.h` defines an `IDisplay` abstract interface; the default `NullDisplay` no-ops until a concrete driver is added.
+ZED-F9P runs at `ROVER_NAV_RATE_HZ` (4 Hz; the base stays at 1 Hz) with auto-PVT, so `gnssUpdate()` never waits for a poll. `ntrip_client.cpp` fetches RTCM from caster → pushes bytes to ZED-F9P via `gnssGetHandle().pushRawData()` each loop cycle. `gnss.cpp` caches the last RTK-corrected position (when `carr_soln > 0`); `gnssGetData()` returns the cached position with `corr_age` computed as seconds since that fix — **for MQTT metrics only**. The live solution is `gnssGetLiveData()` (with `itow`, `h_acc`, `v_acc`), `gnssLiveAgeMs()` and `gnssCorrAgeS()` (time since the last RTCM push, or the module's own correction age if larger).
+
+`rover_gate.cpp` is the accuracy gate on the live solution: fresh PVT (`ACC_GATE_GNSS_STALE_MS`), corrections < `ACC_GATE_CORR_AGE_S`, RTK fixed, hAcc ≤ `ACC_GATE_H_MM`, vAcc ≤ `ACC_GATE_V_MM`, all held for `ACC_GATE_HOLD_MS`. Until it first passes the rover is "booting" (CYD: boot screen; OTA check window). `display.h` defines an `IDisplay` abstract interface (`update`, `selectPreset`, `savePreset`, `otaProgress`); the S3 rover uses `NullDisplay`, the CYD `CydDisplay` (`display_cyd.cpp`): boot screen → HUD once the gate passes. On the HUD the numbers blank (`--.--`) with a red `NOT ACCURATE · <item>` bar whenever the gate does not hold. Position samples are appended once per new iTOW that meets the gate (buffer cleared otherwise): live readout = last `LIVE_AVG_SAMPLES` (2), preset save = last `PRESET_AVG_WINDOW_MS` (10 s). `CYD_FAKE_STATE` (commented out in `platformio.ini`) drives fake boot stages, the gate and the HUD for bench tests.
 
 **Logging:**
 `logger.h` provides `logMsg()` — a `printf`-style function that writes to both Serial and MQTT (`mqtt/logs/v<fw>/<mode>/<hostname>`). Controlled by `LOG_SERIAL_ENABLED` / `LOG_MQTT_ENABLED` in `config.h`. Call it from the loop task only: never from the esp_mqtt event handler (it runs in the esp_mqtt task) or from WiFi event / Ticker callbacks (`wifi_manager.cpp` uses `Serial`). `mqtt_manager.cpp` logs only from `mqttUpdate()` / `mqttPlannedDisconnect()`. OTA messages after WiFi shutdown must use `Serial` directly.
@@ -69,6 +71,7 @@ The mode is selected at compile time via `build_flags` in `platformio.ini`: `-D 
 **MQTT (`mqtt_manager.cpp`):** ESP-IDF `esp_mqtt` (`<mqtt_client.h>`, IDF 4.4 flat `esp_mqtt_client_config_t`): `mqtts://` with `cert_pem = CA_BUNDLE_PEM`, client id = hostname, keepalive 60, last will `mqtt/status/<mode>/<hostname>` = `offline` (QoS 1, retained); `online` is published from the `MQTT_EVENT_CONNECTED` handler. esp_mqtt runs in its own task and reconnects by itself (`MQTT_RECONNECT_DELAY_MS`). The event handler only updates volatile counters; `mqttUpdate()` (loop) creates/starts the client once WiFi is up and the clock is set, logs events, and on `Not authorized` destroys the client and retries after `MQTT_AUTH_BACKOFF_MS`. Only the loop task creates, stops or destroys the client (`esp_mqtt_client_stop()` cannot be called from the handler). `mqttPlannedDisconnect()` publishes `offline`, waits for its PUBACK, stops (sends DISCONNECT → broker discards the will) and destroys the client; `mqttResume()` undoes it. Call it before any planned restart (OTA, health watchdog). TLS cost: ~40–50 KB internal heap per session.
 
 **OTA flow (when enabled):**
+Manifest keys: `stationary`, `rover` (S3), `rover-cyd` (CYD). **Rover:** exactly one check per boot (`otaBootCheck()`), called from `main.cpp` only while the gate has not passed yet, once WiFi + clock are up; MQTT is held until that check is settled (one TLS session at a time on the CYD). Progress goes to `IDisplay::otaProgress()` via a plain function pointer. Any failure shows `[SKIP]`, restores WiFi/MQTT/NTRIP, no retry until the next boot; no periodic polling. **Stationary:**
 `ota_updater.cpp` polls the manifest URL every 5 min over HTTPS with Basic Auth (logs internal heap at each check) → compares version → closes NTRIP casters + `mqttPlannedDisconnect()` (publishes `offline`, frees the MQTT TLS session) → downloads `.bin` → streams to flash via internal SRAM IO buffer → shuts down WiFi → verifies image → reboots. On failure it calls `mqttResume()`. See [docs/OTA.md](docs/OTA.md) for full setup instructions including the OTA server.
 
 **Connectivity:** `wifi_manager.cpp` cycles through multiple AP credentials on disconnect (`Ticker` one-shot timers). esp_mqtt reconnects on its own once WiFi is back.
@@ -77,13 +80,13 @@ The mode is selected at compile time via `build_flags` in `platformio.ini`: `-D 
 - Red 2× = GNSS I2C error
 - Red 1× = no WiFi
 - Yellow 1× = NTP not synced
-- Yellow 2× = NTRIP issue (rover: client down or corrections stale >60s; stationary: all casters disconnected or corrections stale >30s)
+- Yellow 2× = NTRIP issue (rover: client down or live correction age >60s; stationary: all casters disconnected or corrections stale >30s)
 - Yellow 3× = MQTT down
 - Blue 1× = all OK
 
-**Health watchdog:** `healthCheckReboot()` restarts the device (after `ntripBroadcasterStop()` + `mqttPlannedDisconnect()`) when the status has been non-OK for `HEALTH_REBOOT_TIMEOUT_MS` (15 min). OTA polls every `OTA_CHECK_INTERVAL_MS` regardless of status, so a broken build (wrong password, unreachable host) can still be replaced over the air.
+**Health watchdog:** `healthCheckReboot()` restarts the device (after `ntripBroadcasterStop()` + `mqttPlannedDisconnect()`) when the status has been non-OK for `HEALTH_REBOOT_TIMEOUT_MS` (15 min). Stationary: any non-OK status counts. Rover: only a GNSS I2C error or an NTRIP/corrections problem (`ntripOk`) counts; WiFi alone and MQTT never reboot the rover. The base polls OTA every `OTA_CHECK_INTERVAL_MS` regardless of status, so a broken build (wrong password, unreachable host) can still be replaced over the air; the rover gets its chance at every boot (including watchdog reboots).
 
-**Key config:** I2C pins (SDA=8, SCL=9), GPS sample interval, MQTT topic and timing (`MQTT_NETWORK_TIMEOUT_MS`, `MQTT_AUTH_BACKOFF_MS`, `MQTT_OFFLINE_ACK_TIMEOUT_MS`), NTRIP timing (`NTRIP_CONNECT_TIMEOUT_MS`, `NTRIP_TLS_HANDSHAKE_TIMEOUT_S`, `NTRIP_MAX_BACKOFF_MS`, `NTRIP_AUTH_BACKOFF_MS`), LED timing, buffer sizes, and OTA URLs are in `src/config.h`.
+**Key config:** I2C pins (SDA=8, SCL=9), GPS sample interval, MQTT topic and timing (`MQTT_NETWORK_TIMEOUT_MS`, `MQTT_AUTH_BACKOFF_MS`, `MQTT_OFFLINE_ACK_TIMEOUT_MS`), NTRIP timing (`NTRIP_CONNECT_TIMEOUT_MS`, `NTRIP_TLS_HANDSHAKE_TIMEOUT_S`, `NTRIP_MAX_BACKOFF_MS`, `NTRIP_AUTH_BACKOFF_MS`), rover nav rate + accuracy gate + averaging (`ROVER_NAV_RATE_HZ`, `ACC_GATE_*`, `LIVE_AVG_SAMPLES`, `PRESET_AVG_WINDOW_MS`), LED timing, buffer sizes, and OTA URLs are in `src/config.h`.
 
 ## Versioning
 
@@ -106,10 +109,14 @@ When making changes: update `CHANGELOG.md` first, then build.
 | `src/gnss_mock.h` / `.cpp` | bench | Fake GNSS data + RTCM3 (1006/1029/1230) generator, only with `-D GNSS_MOCK` |
 | `src/status_led.h` / `.cpp` | both | NeoPixel blink state machine |
 | `src/ntrip_broadcaster.h` / `.cpp` | stationary | Simultaneous multi-caster RTCM broadcaster (plain TCP or TLS per caster) |
-| `src/ntrip_client.h` / `.cpp` | rover | NTRIP correction client |
+| `src/ntrip_client.h` / `.cpp` | rover | NTRIP correction client (byte counter + last error for the boot screen) |
+| `src/rover_gate.h` / `.cpp` | rover | Accuracy gate on the live solution (boot screen → HUD, blanking, OTA window) |
 | `src/display.h` | rover | `IDisplay` abstract interface + `NullDisplay` default |
+| `src/display_cyd.h` / `.cpp`, `display_cyd_palette.h` | rover (CYD) | Boot screen + touch HUD (presets A–D in NVS) |
+| `src/touch_cyd.h` / `.cpp` | rover (CYD) | XPT2046 soft-SPI touch, tap / long-press |
+| `src/rover_state.h` | rover (CYD) | HUD state struct |
 | `src/logger.h` | both | Header-only dual-backend logging (Serial + MQTT) |
-| `src/ota_updater.h` / `.cpp` | both (opt-in) | Poll-based OTA firmware updater (requires `-D OTA_ENABLED`) |
+| `src/ota_updater.h` / `.cpp` | both (opt-in) | OTA updater (requires `-D OTA_ENABLED`): base polls, rover checks once per boot |
 | `src/main.cpp` | both | Setup + cooperative loop |
 | `read_version.py` | build | PlatformIO pre-script: injects `FW_VERSION` from `CHANGELOG.md` |
 
@@ -158,7 +165,7 @@ Key fields:
 
 ## Hardware
 
-- Board: ESP32-S3-DevKitC-1 (WROOM1 N16R8)
+- Board: ESP32-S3-DevKitC-1 (WROOM1 N16R8); field rover: ESP32-2432S028 "CYD" (ESP32-WROOM-32, 4 MB flash, no PSRAM, `min_spiffs.csv`: two 0x1E0000 app slots, NVS presets at 0x9000 — never `erase_flash`)
 - GNSS: u-blox ZED-F9P connected via I2C (SDA=GPIO 8, SCL=GPIO 9, 400 kHz)
 - Antenna: Multi-band GNSS (L1/L2/L5, GPS/Galileo/GLONASS/BeiDou)
 - RGB LED: onboard NeoPixel on GPIO 48 (status indicator, brightness 32/255)

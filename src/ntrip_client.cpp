@@ -53,6 +53,16 @@ static uint32_t    _lastDataMs     = 0;
 static uint32_t    _reconnectAfter = 0;
 static uint8_t     _rtcmBuf[RTCM_BUF_LEN];
 static uint32_t    _corrCount      = 0;
+static uint32_t    _byteCount      = 0;
+static char        _lastError[48]  = "";
+
+static void setError(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void setError(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(_lastError, sizeof(_lastError), fmt, args);
+    va_end(args);
+}
 
 // Log NTRIP state changes without flooding: repeat the same message at most
 // once a minute (the client retries every NTRIP_RECONNECT_DELAY_MS).
@@ -81,6 +91,7 @@ static void startConnect() {
     _client.stop();
     if (!_client.connect(NTRIP_HOST, NTRIP_PORT, (int32_t)NTRIP_CONNECT_TIMEOUT_MS)) {
         logThrottled("[NTRIP] Connection to %s:%d failed", NTRIP_HOST, NTRIP_PORT);
+        setError("cannot connect");
         scheduleRetry();
         return;
     }
@@ -110,10 +121,12 @@ static void processHandshake() {
         if (!_client.connected()) {
             logThrottled("[NTRIP] %s:%d/%s closed without a reply",
                          NTRIP_HOST, NTRIP_PORT, NTRIP_MOUNTPOINT);
+            setError("closed without a reply");
             scheduleRetry();
         } else if (millis() - _lastDataMs > NTRIP_TIMEOUT_MS) {
             logThrottled("[NTRIP] Handshake timeout (no reply in %lu ms)",
                          (unsigned long)NTRIP_TIMEOUT_MS);
+            setError("no reply from caster");
             scheduleRetry();
         }
         return;
@@ -131,14 +144,17 @@ static void processHandshake() {
                NTRIP_MOUNTPOINT, line.c_str());
         _state      = NtripState::STREAMING;
         _lastDataMs = millis();
+        _lastError[0] = '\0';
         return;
     }
 
     if (line.startsWith("SOURCETABLE")) {
         logThrottled("[NTRIP] /%s not available (no base connected?): %s",
                      NTRIP_MOUNTPOINT, line.c_str());
+        setError("no base on /%s", NTRIP_MOUNTPOINT);
     } else {
         logThrottled("[NTRIP] /%s refused: %s", NTRIP_MOUNTPOINT, line.c_str());
+        setError("%s", line.length() ? line.c_str() : "refused");
     }
     scheduleRetry();
 }
@@ -148,10 +164,12 @@ static void processStream() {
     if (avail <= 0) {
         if (!_client.connected()) {
             logThrottled("[NTRIP] Stream closed by caster");
+            setError("stream closed by caster");
             scheduleRetry();
         } else if (millis() - _lastDataMs > NTRIP_TIMEOUT_MS) {
             logThrottled("[NTRIP] No data for %lu ms, reconnecting",
                          (unsigned long)NTRIP_TIMEOUT_MS);
+            setError("no data for %lu s", (unsigned long)(NTRIP_TIMEOUT_MS / 1000));
             scheduleRetry();
         }
         return;
@@ -163,6 +181,7 @@ static void processStream() {
         gnssGetHandle().pushRawData(_rtcmBuf, nRead);
         gnssNotifyCorrPush();
         _corrCount++;
+        _byteCount += nRead;
         _lastDataMs = millis();
     }
 }
@@ -206,6 +225,14 @@ void ntripOnWifiDisconnect() {
 
 uint32_t ntripGetCorrCount() {
     return _corrCount;
+}
+
+uint32_t ntripBytesReceived() {
+    return _byteCount;
+}
+
+const char* ntripLastError() {
+    return (_state == NtripState::STREAMING) ? "" : _lastError;
 }
 
 #endif // MODE_ROVER

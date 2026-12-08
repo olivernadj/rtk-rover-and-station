@@ -4,9 +4,21 @@ OTA is **opt-in**. It is enabled by adding `-D OTA_ENABLED` to `build_flags` in 
 
 ## How it works
 
-When enabled, the device polls a manifest URL every 5 minutes over HTTPS with HTTP Basic Auth. The manifest contains an MD5 checksum for each firmware mode. If the checksum differs from the currently running firmware, the device downloads the new `.bin`, verifies its MD5, flashes it to the inactive OTA partition, and reboots.
+The device fetches a manifest over HTTPS with HTTP Basic Auth. The manifest has one entry per firmware (`stationary`, `rover`, `rover-cyd`) with `version`, `url` and `md5`. If the entry's `version` differs from the running `FW_VERSION`, the device downloads the new `.bin`, verifies its MD5, flashes it to the inactive OTA partition, and reboots.
 
-The first check after a fresh USB flash will always trigger an OTA update (the device has no record of its own MD5). After that, it only updates when the manifest changes.
+When the device checks:
+
+| Firmware | Manifest key | When |
+|----------|--------------|------|
+| `env:stationary` (base station) | `stationary` | Every `OTA_CHECK_INTERVAL_MS` (5 min); up to 3 retries per new md5 |
+| `env:rover` (ESP32-S3) | `rover` | **Once per boot**, see below |
+| `env:rover-cyd` (CYD) | `rover-cyd` | **Once per boot**, see below |
+
+The key is matched with its quotes, so `"rover"` never matches `"rover-cyd"`.
+
+**Rover (since 0.16.0):** one check per boot, only while the boot screen is up (the accuracy gate has not passed yet), once WiFi and the clock are ready. MQTT starts only after this check, so the CYD (no PSRAM) never holds the MQTT and OTA TLS sessions at the same time; the `[OTA] Heap at manifest check` line shows the headroom. On the CYD the boot screen shows `Update  <ver> is current`, or the download progress with `DO NOT POWER OFF`, or `[SKIP] <reason>` on any failure (server unreachable, HTTP error, bad MD5, flash/verify error). After a failure WiFi, NTRIP and MQTT are restored and nothing is retried until the next boot (a watchdog reboot counts). There is no periodic polling on the rover: the hotspot is only on while leveling, and the rover must never reboot under the operator. If the gate passes before WiFi + time are ready, the check is skipped for that boot.
+
+The CYD uses `min_spiffs.csv` (two 0x1E0000 app slots) since 0.16.0; the stock `esp32dev` table has only 0x140000 per slot. The first 0.16.0 flash must be a USB `pio run -e rover-cyd -t upload` (it writes the new partition table; NVS at 0x9000 with the presets is untouched). Never `erase_flash`.
 
 ## Enabling OTA
 
@@ -25,7 +37,7 @@ constexpr char     OTA_MANIFEST_URL[]    = "https://iot.katatai.com/ota/bench/ma
 #else
 constexpr char     OTA_MANIFEST_URL[]    = "https://iot.katatai.com/ota/manifest.json";
 #endif
-constexpr uint32_t OTA_CHECK_INTERVAL_MS = 300000UL;  // 5 minutes
+constexpr uint32_t OTA_CHECK_INTERVAL_MS = 300000UL;  // 5 minutes (stationary only)
 ```
 
 The OTA server is `https://iot.katatai.com/ota` (the `ota` service of the katatai Swarm IoT stack, deployed from the `mqtt-monitoring` repo). Until 0.15.0 it was `https://rtk-ota.top/firmware/...`, which was decommissioned on 2026-12-07 after the base station updated to 0.15.1 through the new server.
@@ -33,7 +45,7 @@ The OTA server is `https://iot.katatai.com/ota` (the `ota` service of the katata
 | What | URL |
 |------|-----|
 | Production manifest | `https://iot.katatai.com/ota/manifest.json` |
-| Production binaries | `https://iot.katatai.com/ota/stationary.bin`, `/ota/rover.bin` |
+| Production binaries | `https://iot.katatai.com/ota/stationary.bin`, `/ota/rover.bin`, `/ota/rover-cyd.bin` |
 | Bench manifest (`env:stationary-bench`, `BENCH_BUILD`) | `https://iot.katatai.com/ota/bench/manifest.json` |
 | Bench binary | `https://iot.katatai.com/ota/bench/stationary.bin` |
 
@@ -71,7 +83,8 @@ rtk-ota-server/
 └── firmware/
     ├── manifest.json
     ├── stationary.bin
-    └── rover.bin
+    ├── rover.bin
+    └── rover-cyd.bin
 ```
 
 ### Dockerfile
@@ -137,6 +150,11 @@ printf 'otauser:%s\n' "$(openssl passwd -apr1 'your_ota_password')"
     "version": "0.5.0",
     "url": "/firmware/rover.bin",
     "md5": "4f2973d607766d5763b6f2976ed2ae67"
+  },
+  "rover-cyd": {
+    "version": "0.16.0",
+    "url": "/firmware/rover-cyd.bin",
+    "md5": "0123456789abcdef0123456789abcdef"
   }
 }
 ```
@@ -145,7 +163,9 @@ The `url` field is a path relative to the server root. The device prepends `OTA_
 
 ### build.sh
 
-A helper script that builds both firmwares, copies the `.bin` files, computes MD5 checksums, and updates the manifest. It reads the version from `CHANGELOG.md` in the firmware repo. Place the OTA server repo as a sibling directory:
+The script below is the original two-firmware version. Since 0.16.0 it also needs a `rover-cyd` build (`pio run -e rover-cyd` → `firmware/rover-cyd.bin`) and a `rover-cyd` manifest entry; `deploy.sh ota` checks every manifest entry generically.
+
+A helper script that builds the firmwares, copies the `.bin` files, computes MD5 checksums, and updates the manifest. It reads the version from `CHANGELOG.md` in the firmware repo. Place the OTA server repo as a sibling directory:
 
 ```bash
 #!/usr/bin/env bash
@@ -214,7 +234,7 @@ echo "Next: commit and push to trigger deployment."
 3. Run `./build.sh` from the OTA server repo
 4. Commit the updated `.bin` files and `manifest.json`
 5. Release to `iot.katatai.com` with `mqtt-monitoring/deploy/swarm/deploy.sh ota` (needs `KATATAI_HOST`). Pushing `rtk-ota-server` `main` only keeps the repo in sync; it releases nothing
-6. Within one check interval, devices fetch the new manifest, see a different version, download, verify the MD5, flash, and reboot
+6. Within one check interval the base station fetches the new manifest, sees a different version, downloads, verifies the MD5, flashes, and reboots. Rovers update at their next boot with WiFi (the CYD: hotspot on at power-up)
 
 ### Testing locally
 

@@ -3,6 +3,14 @@
 #include "display_cyd.h"
 #include "display_cyd_palette.h"
 #include "ntrip_client.h"
+#include "rover_gate.h"
+#include "config.h"
+#include "secrets.h"
+#include "clock_sync.h"
+#include "mqtt_manager.h"
+#ifdef OTA_ENABLED
+#include "ota_updater.h"
+#endif
 #include <Arduino.h>
 #include <TFT_eSPI.h>
 #include <WiFi.h>
@@ -22,10 +30,10 @@ static constexpr const char* NVS_NAMESPACE = "rover-pres";
 // state even in the worst-case phase alignment.
 static constexpr uint32_t FLASH_MS = 250;
 
-// Rolling position buffer: 10s of samples at the HUD's 4 Hz redraw rate.
-// Used to smooth the delta-band "hero" readings and to capture a stable
-// averaged position at the moment a user long-presses A/B/C/D.
-// 64 slots leaves plenty of headroom; each slot is 24 B so total ~1.5 KB.
+// Rolling position buffer: one sample per NEW position (new NAV-PVT iTOW)
+// that meets the accuracy gate conditions; cleared whenever a new position
+// fails them, so an average never mixes in float / inaccurate positions.
+// 64 slots = 16 s at 4 Hz, enough for the 10 s preset window (~40 samples).
 namespace {
 struct PositionSample {
     double   lat_deg;
@@ -34,7 +42,8 @@ struct PositionSample {
     uint32_t ms;
 };
 constexpr size_t   POSBUF_SIZE    = 64;
-constexpr uint32_t AVG_WINDOW_MS  = 10000;
+static_assert(POSBUF_SIZE >= (PRESET_AVG_WINDOW_MS / 1000 + 2) * ROVER_NAV_RATE_HZ,
+              "position buffer too small for the preset averaging window");
 PositionSample _posBuf[POSBUF_SIZE];
 size_t _posBufHead  = 0;
 size_t _posBufCount = 0;
@@ -45,27 +54,34 @@ void appendPositionSample(double lat, double lon, float alt) {
     if (_posBufCount < POSBUF_SIZE) _posBufCount++;
 }
 
-struct AvgPosition { double lat_deg; double lon_deg; float alt_m; bool valid; };
+void clearPositionSamples() {
+    _posBufCount = 0;
+}
 
-// Average of all samples within the last AVG_WINDOW_MS. `valid=false` if
-// the buffer is empty (pre-first-fix), letting callers fall back to the
-// instantaneous fix.
-AvgPosition computeAvgPosition() {
+struct AvgPosition { double lat_deg; double lon_deg; float alt_m; size_t n; bool valid; };
+
+// Average of the newest samples: at most maxN of them, and only those within
+// the last windowMs. valid=false when the buffer is empty.
+AvgPosition computeAvgPosition(size_t maxN, uint32_t windowMs) {
     uint32_t now = millis();
-    double sumLat = 0.0, sumLon = 0.0;
-    float  sumAlt = 0.0f;
+    double sumLat = 0.0, sumLon = 0.0, sumAlt = 0.0;
     size_t n = 0;
-    for (size_t i = 0; i < _posBufCount; ++i) {
+    for (size_t i = 0; i < _posBufCount && n < maxN; ++i) {
         const PositionSample& s = _posBuf[(_posBufHead + POSBUF_SIZE - 1 - i) % POSBUF_SIZE];
-        if (now - s.ms > AVG_WINDOW_MS) break;
+        if (now - s.ms > windowMs) break;
         sumLat += s.lat_deg;
         sumLon += s.lon_deg;
         sumAlt += s.alt_m;
         n++;
     }
-    if (n == 0) return {0, 0, 0, false};
-    return {sumLat / n, sumLon / n, sumAlt / n, true};
+    if (n == 0) return {0, 0, 0, 0, false};
+    return {sumLat / n, sumLon / n, (float)(sumAlt / n), n, true};
 }
+
+// Live readout: the last LIVE_AVG_SAMPLES positions (0.5 s at 4 Hz).
+AvgPosition liveAvg()   { return computeAvgPosition(LIVE_AVG_SAMPLES, PRESET_AVG_WINDOW_MS); }
+// Preset save: every position of the last PRESET_AVG_WINDOW_MS (10 s).
+AvgPosition presetAvg() { return computeAvgPosition(POSBUF_SIZE, PRESET_AVG_WINDOW_MS); }
 } // namespace
 
 // ---- 4-bit sprite with custom palette --------------------------------------
@@ -99,6 +115,12 @@ enum : uint8_t {
     PI_BAD_RED    = 8,
     PI_IDLE_GRAY  = 9,
     PI_BLACK      = 10,
+    // Boot screen (terminal look)
+    PI_TERM       = 11,   // default terminal text
+    PI_T_GREEN    = 12,   // [ OK ]
+    PI_T_CYAN     = 13,   // [ .. ]
+    PI_T_YELLOW   = 14,   // [WARN], DO NOT POWER OFF
+    PI_T_RED      = 15,   // [FAIL]
 };
 
 static uint16_t palette16[16] = {
@@ -113,7 +135,11 @@ static uint16_t palette16[16] = {
     palette::BAD_RED,    // 8
     palette::IDLE_GRAY,  // 9
     TFT_BLACK,           // 10 (pill letter on colored pill)
-    0, 0, 0, 0, 0        // unused
+    RGB565(200, 200, 200), // 11 terminal text
+    RGB565( 59, 209, 111), // 12 boot [ OK ]
+    RGB565( 60, 200, 230), // 13 boot [ .. ]
+    RGB565(242, 194,  48), // 14 boot [WARN]
+    RGB565(255,  90,  90), // 15 boot [FAIL]
 };
 
 static uint8_t ageColorIdx(float age_s) {
@@ -259,9 +285,14 @@ void CydDisplay::drawCoords() {
     frame.drawString(lonBuf, lx + lw - 6, ly + 3 + 14);
     frame.drawString(altBuf, lx + lw - 6, ly + 3 + 28);
 
-    fmtLat(latBuf, sizeof(latBuf), _state.lat_deg);
-    fmtLon(lonBuf, sizeof(lonBuf), _state.lon_deg);
-    fmtAlt(altBuf, sizeof(altBuf), _state.alt_m);
+    if (_blanked) {
+        // Gate lost: never show a position that may be wrong.
+        strcpy(latBuf, "--.--"); strcpy(lonBuf, "--.--"); strcpy(altBuf, "--.--");
+    } else {
+        fmtLat(latBuf, sizeof(latBuf), _state.lat_deg);
+        fmtLon(lonBuf, sizeof(lonBuf), _state.lon_deg);
+        fmtAlt(altBuf, sizeof(altBuf), _state.alt_m);
+    }
     frame.drawString(latBuf, rx + rw - 6, ry + 3);
     frame.drawString(lonBuf, rx + rw - 6, ry + 3 + 14);
     frame.drawString(altBuf, rx + rw - 6, ry + 3 + 28);
@@ -292,10 +323,37 @@ void CydDisplay::drawDelta() {
     frame.setTextColor(PI_TEXT, PI_BG);
 
     char buf[20];
+    if (_blanked) {
+        frame.drawString("--.--", W - 10, 89);
+        frame.drawString("--.--", W - 10, 129);
+        return;
+    }
     fmtDist(buf, sizeof(buf), _state.preset_dh[_state.selected]);
     frame.drawString(buf, W - 10, 89);
     fmtDist(buf, sizeof(buf), _state.preset_dv[_state.selected]);
     frame.drawString(buf, W - 10, 129);
+}
+
+// Red bar between the delta band and the stats row (reserved space, so the
+// layout never jumps): "NOT ACCURATE · <failing item>".
+void CydDisplay::drawNotAccurateBar() {
+    const GateStatus& g = gateGet();
+    char why[32];
+    if (g.okNow) snprintf(why, sizeof(why), "SETTLING %.1f s", g.holdMs / 1000.0f);
+    else         gateFailText(g, why, sizeof(why));
+
+    constexpr int y = 158, h = 18;
+    frame.fillRect(0, y, W, h, PI_BAD_RED);
+    frame.setTextFont(2);
+    frame.setTextDatum(ML_DATUM);
+    frame.setTextColor(PI_BLACK, PI_BAD_RED);
+    const char* left = "NOT ACCURATE";
+    int wl = frame.textWidth(left);
+    int wr = frame.textWidth(why);
+    int x  = (W - (wl + 14 + wr)) / 2;
+    frame.drawString(left, x, y + h / 2);
+    frame.fillRect(x + wl + 6, y + h / 2 - 1, 3, 3, PI_BLACK);   // middle dot
+    frame.drawString(why, x + wl + 14, y + h / 2);
 }
 
 void CydDisplay::drawStats() {
@@ -427,27 +485,352 @@ void CydDisplay::selectPreset(uint8_t i) {
 
 void CydDisplay::savePreset(uint8_t i) {
     if (i >= 4) return;
-    if (!_hasLiveFix) {
-        Serial.printf("[HUD] savePreset %c skipped (no 3D fix yet)\n", (char)('A' + i));
+    // Only while the gate holds (numbers on screen): never save a position
+    // that may be wrong.
+    if (!_hudMode || !gateGet().passed) {
+        Serial.printf("[HUD] savePreset %c skipped (not accurate)\n", (char)('A' + i));
         return;
     }
-    // Capture the averaged position at the moment of the long-press so the
-    // saved point isn't biased by a single noisy sample. Fall back to the
-    // instantaneous fix if the rolling window hasn't filled yet.
-    AvgPosition avg = computeAvgPosition();
-    double lat = avg.valid ? avg.lat_deg : _state.lat_deg;
-    double lon = avg.valid ? avg.lon_deg : _state.lon_deg;
-    float  alt = avg.valid ? avg.alt_m   : _state.alt_m;
+    // Average of every accurate position of the last PRESET_AVG_WINDOW_MS so
+    // the saved point isn't biased by a single noisy sample.
+    AvgPosition avg = presetAvg();
+    if (!avg.valid) {
+        Serial.printf("[HUD] savePreset %c skipped (no samples)\n", (char)('A' + i));
+        return;
+    }
 
     _state.preset_saved[i] = true;
-    _state.preset_lat[i]   = lat;
-    _state.preset_lon[i]   = lon;
-    _state.preset_alt[i]   = alt;
+    _state.preset_lat[i]   = avg.lat_deg;
+    _state.preset_lon[i]   = avg.lon_deg;
+    _state.preset_alt[i]   = avg.alt_m;
     writePresetToNvs(i);
     _buttonFlashUntilMs[i] = millis() + FLASH_MS;
-    Serial.printf("[HUD] saved preset %c at %.6f,%.6f,%.2fm (avg of %s)\n",
-                  (char)('A' + i), lat, lon, alt,
-                  avg.valid ? "last 10 s" : "single sample -- buffer cold");
+    Serial.printf("[HUD] saved preset %c at %.8f,%.8f,%.3fm (avg of %u positions, last %lu s)\n",
+                  (char)('A' + i), avg.lat_deg, avg.lon_deg, avg.alt_m,
+                  (unsigned)avg.n, (unsigned long)(PRESET_AVG_WINDOW_MS / 1000));
+}
+
+// ---- boot screen -----------------------------------------------------------
+//
+// Linux-style boot log in the GLCD 6x8 font (53x30 chars), black background,
+// one line per stage, updated in place every redraw. Design reference:
+// docs/boot-screen-drafts.html. Shown until the accuracy gate first passes.
+
+namespace {
+constexpr int TERM_X0  = 6;    // left margin, px
+constexpr int TERM_Y0  = 5;    // header baseline row, px
+constexpr int ROW_H    = 8;    // line pitch, px (GLCD glyphs are 8 px tall)
+constexpr int ROW0_Y   = 21;   // first stage line
+constexpr int VAL_COL  = 20;   // value column ("[ OK ] Name         value")
+constexpr int LAST_COL = 51;   // (320 - 6) / 6 = 52 full columns: 0..51
+constexpr int VAL_CHARS = LAST_COL - VAL_COL + 1;   // value width up to the right edge
+
+enum class Tag : uint8_t { Ok, Warn, Fail, Skip, Wait };
+
+int rowY(int row) { return ROW0_Y + row * ROW_H; }
+
+// Draw text at a character column; '\x7f' renders as a middle dot (the GLCD
+// font has none in its ASCII range).
+int termText(int col, int y, const char* s, uint8_t color) {
+    int x = TERM_X0 + col * 6;
+    for (; *s; ++s, x += 6) {
+        if (*s == '\x7f') { frame.fillRect(x + 2, y + 3, 2, 2, color); continue; }
+        // GLCD 6x8 font (classic glyph renderer), palette indices as colours.
+        frame.drawChar(x, y, (uint16_t)(uint8_t)*s, color, PI_BLACK, 1);
+    }
+    return (x - TERM_X0) / 6;   // column after the text
+}
+
+void drawTag(int y, Tag t) {
+    switch (t) {
+        case Tag::Ok:   termText(0, y, "[ OK ]", PI_T_GREEN);  break;
+        case Tag::Warn: termText(0, y, "[WARN]", PI_T_YELLOW); break;
+        case Tag::Fail: termText(0, y, "[FAIL]", PI_T_RED);    break;
+        case Tag::Skip: termText(0, y, "[SKIP]", PI_TEXT_DIM); break;
+        case Tag::Wait: termText(0, y, "[ .. ]", PI_T_CYAN);   break;
+    }
+}
+
+void drawStage(int row, Tag t, const char* name, const char* value,
+               uint8_t valueColor = PI_TERM) {
+    int y = rowY(row);
+    drawTag(y, t);
+    termText(7, y, name, PI_TERM);
+    char v[VAL_CHARS + 1];
+    snprintf(v, sizeof(v), "%s", value);
+    termText(VAL_COL, y, v, valueColor);
+}
+
+// Accuracy in mm -> compact text, at most 6 chars: "1.8 cm", "15 cm", "2.3 m".
+void fmtAcc(char* out, size_t n, uint32_t mm) {
+    if (mm < 100)          snprintf(out, n, "%.1f cm", mm / 10.0f);
+    else if (mm < 1000)    snprintf(out, n, "%.0f cm", mm / 10.0f);
+    else if (mm < 100000)  snprintf(out, n, "%.1f m", mm / 1000.0f);
+    else                   snprintf(out, n, ">99 m");
+}
+
+const char SPINNER[4] = {'|', '/', '-', '\\'};
+
+// ---- boot-screen inputs: live modules, or a fake timeline ------------------
+#ifdef CYD_FAKE_STATE
+float    fakeT()         { return millis() / 1000.0f; }
+bool     bvGnssError()   { return false; }
+bool     bvGnssStale()   { return false; }
+bool     bvWifiUp()      { return fakeT() > 2.0f; }
+void     bvSsid(char* o, size_t n) { snprintf(o, n, "Hotspot-5G"); }
+int      bvRssi()        { return -58; }
+bool     bvClockSet()    { return fakeT() > 3.0f; }
+bool     bvMqttUp()      { return fakeT() > 5.0f; }
+bool     bvNtripUp()     { return fakeT() > 6.0f; }
+const char* bvNtripErr() { return ""; }
+uint32_t bvNtripBytes()  { return fakeT() > 6.0f ? (uint32_t)((fakeT() - 6.0f) * 1100.0f) : 0; }
+#else
+bool     bvGnssError()   { return gnssHasError(); }
+bool     bvGnssStale()   { return gnssLiveAgeMs() > ACC_GATE_GNSS_STALE_MS; }
+bool     bvWifiUp()      { return WiFi.isConnected(); }
+void     bvSsid(char* o, size_t n) { snprintf(o, n, "%s", WiFi.SSID().c_str()); }
+int      bvRssi()        { return WiFi.RSSI(); }
+bool     bvClockSet()    { return clockIsSet(); }
+bool     bvMqttUp()      { return mqttIsConnected(); }
+bool     bvNtripUp()     { return ntripIsConnected(); }
+const char* bvNtripErr() { return ntripLastError(); }
+uint32_t bvNtripBytes()  { return ntripBytesReceived(); }
+#endif
+
+// OTA line state for the boot screen.
+enum class BootOta : uint8_t { Waiting, Checking, Current, Updating, Skipped, Disabled };
+
+BootOta bvOta() {
+#if defined(CYD_FAKE_STATE)
+    return fakeT() > 4.0f ? BootOta::Current : BootOta::Waiting;
+#elif defined(OTA_ENABLED)
+    switch (otaBootStatus().state) {
+        case OtaBootState::Waiting:     return BootOta::Waiting;
+        case OtaBootState::Checking:    return BootOta::Checking;
+        case OtaBootState::Current:     return BootOta::Current;
+        case OtaBootState::Skipped:     return BootOta::Skipped;
+        default:                        return BootOta::Updating;
+    }
+#else
+    return BootOta::Disabled;
+#endif
+}
+} // namespace
+
+void CydDisplay::renderBoot() {
+    uint32_t now = millis();
+    const GateStatus& g = gateGet();
+    char v[64];
+
+    frame.fillSprite(PI_BLACK);
+    frame.setTextFont(1);   // GLCD; also clears any GFX free font (drawChar needs it)
+    frame.setTextSize(1);
+
+    // Header + rule
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "RTK Rover %s \x7f %s \x7f CYD", FW_VERSION, WiFi.getHostname());
+    termText(0, TERM_Y0, hdr, PI_TEXT);
+    frame.drawFastHLine(TERM_X0, 16, W - 2 * TERM_X0, PI_IDLE_GRAY);
+
+    bool wifiUp  = bvWifiUp();
+    bool clockOk = bvClockSet();
+
+    // 0 GNSS
+    if (bvGnssError())
+        drawStage(0, Tag::Fail, "GNSS", "no ZED-F9P on I2C (SDA22/SCL27)", PI_T_RED);
+    else if (!g.haveData)
+        drawStage(0, Tag::Wait, "GNSS", "waiting for data");
+    else if (bvGnssStale())
+        drawStage(0, Tag::Fail, "GNSS", "no data from ZED-F9P", PI_T_RED);
+    else {
+        snprintf(v, sizeof(v), "ZED-F9P on I2C, %u Hz", (unsigned)ROVER_NAV_RATE_HZ);
+        drawStage(0, Tag::Ok, "GNSS", v);
+    }
+
+    // 1 WiFi
+    if (wifiUp) {
+        char ssid[33];
+        bvSsid(ssid, sizeof(ssid));
+        snprintf(v, sizeof(v), "%.20s  %d dBm", ssid, bvRssi());
+        drawStage(1, Tag::Ok, "WiFi", v);
+    } else {
+        drawStage(1, Tag::Wait, "WiFi", "connecting");
+    }
+
+    // 2 Time (needed only for OTA/MQTT TLS; never holds the main screen)
+    if (clockOk) {
+        time_t t = time(nullptr);
+        struct tm tm_utc;
+        gmtime_r(&t, &tm_utc);
+        strftime(v, sizeof(v), "%Y-%m-%d %H:%M:%S UTC", &tm_utc);
+        drawStage(2, Tag::Ok, "Time", v);
+    } else {
+        drawStage(2, Tag::Wait, "Time", wifiUp ? "waiting for NTP" : "waiting for WiFi");
+    }
+
+    // 3 Update (never blocks)
+    BootOta ota = bvOta();
+#ifdef OTA_ENABLED
+#ifndef CYD_FAKE_STATE
+    if (ota == BootOta::Updating) {
+        const OtaBootStatus& st = otaBootStatus();
+        snprintf(v, sizeof(v), "%s -> %s", FW_VERSION, st.newVersion);
+        drawStage(3, Tag::Wait, "Update", v);
+        unsigned pct = st.total ? (unsigned)((uint64_t)st.written * 100 / st.total) : 0;
+        constexpr int BAR = 24;   // + "  100 %" ends at LAST_COL
+        int filled = (int)(pct * BAR / 100);
+        char bar[BAR + 1];
+        memset(bar, '#', filled);
+        bar[filled] = '\0';
+        int col = termText(VAL_COL, rowY(4), bar, PI_T_CYAN);
+        memset(bar, '-', BAR - filled);
+        bar[BAR - filled] = '\0';
+        col = termText(col, rowY(4), bar, PI_BORDER);
+        snprintf(v, sizeof(v), "  %u %%", pct);
+        termText(col, rowY(4), v, PI_TERM);
+        if (st.state == OtaBootState::Rebooting)
+            snprintf(v, sizeof(v), "verified, rebooting");
+        else if (st.total && st.written >= st.total)
+            snprintf(v, sizeof(v), "verifying image");
+        else if (st.total)
+            snprintf(v, sizeof(v), "%u KB of %u KB",
+                     (unsigned)(st.written / 1024), (unsigned)(st.total / 1024));
+        else
+            snprintf(v, sizeof(v), "connecting");
+        termText(VAL_COL, rowY(5), v, PI_TERM);
+        termText(VAL_COL, rowY(7), "DO NOT POWER OFF", PI_T_YELLOW);
+        return;   // the remaining stages are hidden while updating
+    }
+#endif
+#endif
+    switch (ota) {
+        case BootOta::Waiting:  drawStage(3, Tag::Wait, "Update", "waiting for WiFi + time"); break;
+        case BootOta::Checking: drawStage(3, Tag::Wait, "Update", "checking for update"); break;
+        case BootOta::Current:
+            snprintf(v, sizeof(v), "%s is current", FW_VERSION);
+            drawStage(3, Tag::Ok, "Update", v);
+            break;
+        case BootOta::Skipped:
+#if defined(OTA_ENABLED) && !defined(CYD_FAKE_STATE)
+            drawStage(3, Tag::Skip, "Update", otaBootStatus().text, PI_TEXT_DIM);
+#endif
+            break;
+        case BootOta::Disabled: drawStage(3, Tag::Skip, "Update", "OTA not enabled", PI_TEXT_DIM); break;
+        case BootOta::Updating: break;   // handled above
+    }
+
+    // 4 MQTT (never blocks: WARN once it had its chance)
+    bool otaSettled = (ota == BootOta::Current || ota == BootOta::Skipped ||
+                       ota == BootOta::Disabled);
+    if (bvMqttUp()) {
+        drawStage(4, Tag::Ok, "MQTT", MQTT_HOST);
+    } else if (!wifiUp || !clockOk || !otaSettled) {
+        _mqttWaitSinceMs = 0;
+        drawStage(4, Tag::Wait, "MQTT", "waiting for WiFi, time, update");
+    } else {
+        if (_mqttWaitSinceMs == 0) _mqttWaitSinceMs = now;
+        if (now - _mqttWaitSinceMs > MQTT_NETWORK_TIMEOUT_MS + 5000UL)
+            drawStage(4, Tag::Warn, "MQTT", "not connected, continuing", PI_T_YELLOW);
+        else
+            drawStage(4, Tag::Wait, "MQTT", "connecting");
+    }
+
+    // 5 NTRIP (blocking: no corrections, no RTK)
+    uint32_t bytes = bvNtripBytes();
+    if (_rateMs == 0 || now - _rateMs >= 1000) {
+        if (_rateMs != 0)
+            _ntripKBs = (bytes - _rateBytes) / 1024.0f * 1000.0f / (now - _rateMs);
+        _rateMs    = now;
+        _rateBytes = bytes;
+    }
+    if (bvNtripUp()) {
+        snprintf(v, sizeof(v), "%s:%d  %.1f KB/s", NTRIP_HOST, NTRIP_PORT, _ntripKBs);
+        drawStage(5, Tag::Ok, "NTRIP", v);
+    } else if (!wifiUp) {
+        drawStage(5, Tag::Wait, "NTRIP", "waiting for WiFi");
+    } else if (bvNtripErr()[0]) {
+        snprintf(v, sizeof(v), "%s, retrying", bvNtripErr());
+        drawStage(5, Tag::Fail, "NTRIP", v, PI_T_RED);
+    } else {
+        snprintf(v, sizeof(v), "connecting %s:%d", NTRIP_HOST, NTRIP_PORT);
+        drawStage(5, Tag::Wait, "NTRIP", v);
+    }
+
+    // 6 Satellites
+    if (!g.haveData) {
+        drawStage(6, Tag::Wait, "Satellites", "waiting for GNSS");
+    } else if (g.fixType >= 3 && g.fixType != 5) {
+        snprintf(v, sizeof(v), "%u in view, 3D fix", g.siv);
+        drawStage(6, Tag::Ok, "Satellites", v);
+    } else {
+        snprintf(v, sizeof(v), "%u in view, %s", g.siv, g.fixType == 2 ? "2D fix" : "no fix");
+        drawStage(6, Tag::Wait, "Satellites", v);
+    }
+
+    bool corrOk = g.corrAgeS < ACC_GATE_CORR_AGE_S;
+
+    // 7 RTK float (latched: first carrier solution after boot)
+    if (_floatAtMs == 0 && g.haveData && g.carrSoln >= 1) _floatAtMs = now ? now : 1;
+    if (_floatAtMs) {
+        snprintf(v, sizeof(v), "after %lu s", (unsigned long)(_floatAtMs / 1000));
+        drawStage(7, Tag::Ok, "RTK float", v);
+    } else {
+        drawStage(7, Tag::Wait, "RTK float", corrOk ? "waiting" : "waiting for corrections");
+    }
+
+    // 8 RTK fixed: live accuracy, over-limit values highlighted
+    char spin[2] = {SPINNER[(now / 250) % 4], 0};
+    int y8 = rowY(8);
+    drawTag(y8, Tag::Wait);
+    termText(7, y8, "RTK fixed", PI_TERM);
+    if (!g.haveData) {
+        termText(VAL_COL, y8, "waiting for GNSS", PI_TERM);
+    } else if (!corrOk) {
+        termText(VAL_COL, y8, "no corrections, cannot fix", PI_T_YELLOW);
+    } else {
+        int col = VAL_COL;
+        if (g.carrSoln == 1)      col = termText(col, y8, "float ", PI_T_YELLOW);
+        else if (g.carrSoln == 0) col = termText(col, y8, "none ",  PI_T_YELLOW);
+        char a[16];
+        col = termText(col, y8, "hAcc ", PI_TERM);
+        fmtAcc(a, sizeof(a), g.hAccMm);
+        col = termText(col, y8, a, g.hAccMm > ACC_GATE_H_MM ? PI_T_YELLOW : PI_TERM);
+        col = termText(col, y8, "  vAcc ", PI_TERM);
+        fmtAcc(a, sizeof(a), g.vAccMm);
+        col = termText(col, y8, a, g.vAccMm > ACC_GATE_V_MM ? PI_T_YELLOW : PI_TERM);
+        termText(col + 2 <= LAST_COL ? col + 2 : col + 1, y8, spin, PI_TERM);
+    }
+
+    // 10 waiting line: the first unmet gate condition + time since boot
+    switch (g.fail) {
+        case GateFail::NoData:      snprintf(v, sizeof(v), "waiting for GNSS data"); break;
+        case GateFail::Corrections: snprintf(v, sizeof(v), "waiting for corrections < %.0f s",
+                                             ACC_GATE_CORR_AGE_S); break;
+        case GateFail::NoRtk:       snprintf(v, sizeof(v), "waiting for RTK float"); break;
+        case GateFail::RtkFloat:    snprintf(v, sizeof(v), "waiting for RTK fixed"); break;
+        case GateFail::HAcc:        snprintf(v, sizeof(v), "waiting for hAcc <= %.1f cm",
+                                             ACC_GATE_H_MM / 10.0f); break;
+        case GateFail::VAcc:        snprintf(v, sizeof(v), "waiting for vAcc <= %.1f cm",
+                                             ACC_GATE_V_MM / 10.0f); break;
+        case GateFail::None:        snprintf(v, sizeof(v), "holding %.1f of %.1f s",
+                                             g.holdMs / 1000.0f, ACC_GATE_HOLD_MS / 1000.0f); break;
+    }
+    termText(7, rowY(10), v, PI_TERM);
+    unsigned long secs = now / 1000;
+    snprintf(v, sizeof(v), "%02lu:%02lu", secs / 60, secs % 60);
+    termText(42, rowY(10), v, PI_TEXT);
+}
+
+void CydDisplay::otaProgress(size_t written, size_t total) {
+    if (!_spriteReady || _hudMode) return;
+    uint32_t now = millis();
+    // State changes (0, 0) and the final chunk always draw; the download
+    // itself redraws at most every 250 ms.
+    bool force = (total == 0) || (written >= total);
+    if (!force && now - _lastDrawMs < 250) return;
+    _lastDrawMs = now;
+    renderBoot();
+    frame.pushSprite(0, 0);
 }
 
 // ---- init + update ---------------------------------------------------------
@@ -521,59 +904,86 @@ void CydDisplay::init() {
 void CydDisplay::update(const GnssData& data) {
     if (!_spriteReady) return;
 
-    static uint32_t _lastDrawMs = 0;
+    const GateStatus& g = gateGet();
+
+#ifndef CYD_FAKE_STATE
+    // ---- sample intake: every loop, one sample per NEW position ----------
+    // A position counts only if it is new (iTOW changed) and meets the gate
+    // conditions right now; any new position that fails them clears the
+    // buffer, so averages never mix in float / inaccurate positions.
+    if (data.valid && (!_haveItow || data.itow != _lastItow)) {
+        _lastItow = data.itow;
+        _haveItow = true;
+        if (g.okNow) {
+            appendPositionSample(data.lat / 1e7 + data.latHp / 1e9,
+                                 data.lon / 1e7 + data.lonHp / 1e9,
+                                 data.alt / 1000.0f);
+        } else {
+            clearPositionSamples();
+        }
+    }
+#else
+    (void)data;
+#endif
+
+    // Boot screen until the gate first passes; then the HUD for good (the
+    // boot screen returns only after a reboot).
+    if (!_hudMode && g.everPassed) {
+        _hudMode = true;
+        Serial.println("[HUD] Accuracy gate passed: main screen");
+#ifndef CYD_FAKE_STATE
+        // Auto-populate preset A on the first accurate position so the delta
+        // band has something to show on a fresh device. Skipped when NVS
+        // already holds a saved slot A.
+        AvgPosition a = liveAvg();
+        if (!_autoSavedA && a.valid) {
+            _state.preset_saved[0] = true;
+            _state.preset_lat[0]   = a.lat_deg;
+            _state.preset_lon[0]   = a.lon_deg;
+            _state.preset_alt[0]   = a.alt_m;
+            writePresetToNvs(0);
+            _autoSavedA = true;
+        }
+#endif
+    }
+
     uint32_t now = millis();
     if (now - _lastDrawMs < 250) return;
     _lastDrawMs = now;
 
+    if (!_hudMode) {
+        renderBoot();
+        frame.pushSprite(0, 0);
+        return;
+    }
+
+    // Numbers only while the gate holds (blank at once when it is lost).
+    _blanked = !g.passed;
+
 #ifdef CYD_FAKE_STATE
-    (void)data;
     rotateFakeState();
 #else
     // ---- map live GNSS + WiFi + NTRIP + time into _state ------------------
-
-    if (data.valid) {
-        _state.lat_deg  = data.lat / 1e7;
-        _state.lon_deg  = data.lon / 1e7;
-        _state.alt_m    = data.alt / 1000.0f;
-        _state.siv      = data.siv;
-        _state.corr_age = data.corr_age;
-        _state.hdop     = data.pdop / 100.0f;
-        if (data.fix_type >= 3) {
-            _hasLiveFix = true;
-            appendPositionSample(_state.lat_deg, _state.lon_deg, _state.alt_m);
-        }
-
-        // Auto-populate preset A on the first 3D fix so the delta band has
-        // something to display on fresh boot. Skipped when NVS already holds
-        // a saved slot A (user has their own preset from a prior session).
-        if (!_autoSavedA && _hasLiveFix) {
-            _state.preset_saved[0] = true;
-            _state.preset_lat[0]   = _state.lat_deg;
-            _state.preset_lon[0]   = _state.lon_deg;
-            _state.preset_alt[0]   = _state.alt_m;
-            writePresetToNvs(0);
-            _autoSavedA = true;
-        }
-
-        // Delta band uses the 15-second rolling average of the rover's own
-        // position (smoother hero readings). The current cell keeps the
-        // instantaneous fix. Fall back to instant values until the buffer
-        // warms up.
-        AvgPosition avg = computeAvgPosition();
-        double refLat = avg.valid ? avg.lat_deg : _state.lat_deg;
-        double refLon = avg.valid ? avg.lon_deg : _state.lon_deg;
-        float  refAlt = avg.valid ? avg.alt_m   : _state.alt_m;
+    AvgPosition live = liveAvg();
+    if (!_blanked && live.valid) {
+        _state.lat_deg = live.lat_deg;
+        _state.lon_deg = live.lon_deg;
+        _state.alt_m   = live.alt_m;
         for (int i = 0; i < 4; ++i) {
             if (_state.preset_saved[i]) {
-                _state.preset_dh[i] = horizDistM(refLat, refLon,
+                _state.preset_dh[i] = horizDistM(live.lat_deg, live.lon_deg,
                                                  _state.preset_lat[i], _state.preset_lon[i]);
                 // dv = current - preset: positive means rover is ABOVE the
                 // reference, negative means rover is BELOW it ("shrinking").
-                _state.preset_dv[i] = refAlt - _state.preset_alt[i];
+                _state.preset_dv[i] = live.alt_m - _state.preset_alt[i];
             }
         }
+    } else {
+        _blanked = true;   // gate says yes but no sample yet: still nothing to show
     }
+    _state.siv      = data.siv;
+    _state.hdop     = data.pdop / 100.0f;
+    _state.corr_age = g.corrAgeS < 99.9f ? g.corrAgeS : 99.9f;
 
     // WiFi row: live SSID + RSSI when connected, "--" otherwise.
     // WiFi.SSID() returns a temporary String; copy directly so the temporary
@@ -589,8 +999,8 @@ void CydDisplay::update(const GnssData& data) {
     }
 
     // NTRIP dot: green means corrections are actively flowing (same rule as
-    // the status LED in status_led.cpp)
-    _state.ntrip_ok = ntripIsConnected() && data.corr_age < 60;
+    // the status LED: live correction age)
+    _state.ntrip_ok = ntripIsConnected() && g.corrAgeS < 60.0f;
 
     // UTC clock from NTP-synced system time
     time_t t = time(nullptr);
@@ -608,6 +1018,7 @@ void CydDisplay::update(const GnssData& data) {
     drawPresetPill();
     drawCoords();
     drawDelta();
+    if (_blanked) drawNotAccurateBar();
     drawStats();
     drawButtons();
 

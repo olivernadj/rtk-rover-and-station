@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-08
+
+Rover release for the field CYD (USB-flashed once, then updated over the air): OTA on both rovers, 4 Hz navigation, an accuracy gate in front of the HUD and a Linux-style boot screen. The base station only picks up the version (it keeps 1 Hz, 5-minute OTA polling and its watchdog rules).
+
+### Added
+- Rover OTA (`-D OTA_ENABLED` in `[env:rover]` and `[env:rover-cyd]`). Manifest keys: `stationary`, `rover` (ESP32-S3), `rover-cyd` (`MODE_ROVER` + `BOARD_CYD`). The rover checks **once per boot**, only while the boot screen is up (accuracy gate not passed yet), after WiFi and the clock are ready; MQTT starts only after that check, so the CYD never holds two TLS sessions at once. No periodic polling on the rover. A failure (server unreachable, bad MD5, flash error) shows `[SKIP]`, restores WiFi/MQTT/NTRIP and is not retried until the next boot. An update shows its progress and `DO NOT POWER OFF` on the boot screen, then reboots
+- `performOta()` takes a progress callback (plain function pointer; null on the base station)
+- Accuracy gate (`src/rover_gate.{h,cpp}`): the HUD shows positions only while RTK fixed, corrections < 5 s old, hAcc <= 20 mm and vAcc <= 30 mm (and live PVT data no older than 2 s) have held for 2 s. It uses the **live** solution, not the cached last-RTK position (the cache stays for MQTT metrics). Constants in `config.h`: `ROVER_NAV_RATE_HZ`, `ACC_GATE_H_MM`, `ACC_GATE_V_MM`, `ACC_GATE_CORR_AGE_S`, `ACC_GATE_HOLD_MS`, `ACC_GATE_GNSS_STALE_MS`, `LIVE_AVG_SAMPLES`, `PRESET_AVG_WINDOW_MS`
+- Gate lost on the main screen: the numbers blank at once (`--.--`), a red bar names the failing item (`NOT ACCURATE · RTK FLOAT`, `NOT ACCURATE · vAcc 4.1 cm`, `NOT ACCURATE · CORRECTIONS 12 s`); they return after the gate holds 2 s again. Presets cannot be saved while the gate is down
+- CYD boot screen (GLCD 6x8 font, one line per stage: GNSS, WiFi, Time, Update, MQTT, NTRIP, Satellites, RTK float, RTK fixed; `[ OK ]` / `[WARN]` / `[FAIL]` / `[SKIP]` / `[ .. ]`). Update and MQTT never block; the main HUD appears when the gate passes. Design reference: `docs/boot-screen-drafts.html`
+- `GnssData` gains `itow`, `h_acc`, `v_acc` (rover: from NAV-PVT); `gnssGetLiveData()`, `gnssLiveAgeMs()`, `gnssCorrAgeS()` (rover)
+- Rover NTRIP client: byte counter and last-error text for the boot screen
+- `CYD_FAKE_STATE` drives fake boot stages, the gate (including a periodic simulated gate loss) and the HUD for bench tests without a ZED-F9P; the real OTA check is skipped in that build
+
+### Changed
+- Rover navigation rate 4 Hz (`ROVER_NAV_RATE_HZ`); the base stays at 1 Hz. MQTT metrics keep `GPS_SAMPLE_INTERVAL_MS`
+- Rover: NMEA output on I2C is switched off (as on the base) so 4 Hz NMEA does not flood the I2C reads
+- HUD averaging: a sample is appended only when a new position (new iTOW) arrives and the gate conditions hold (before, every 250 ms redraw appended one, so a 1 Hz fix counted ~4x). Live readout (delta band, current coordinates) = average of the last 2 positions; preset save (long-press) = average of the last 10 s. Preset A is auto-saved when the gate first passes, not on the first 3D fix
+- Rover health watchdog counts only GNSS I2C errors and NTRIP/corrections problems (NTRIP down or live corrections older than 60 s). WiFi alone and MQTT are ignored. Base station unchanged
+- Rover status LED / HUD NTRIP dot use the live correction age instead of the age of the cached RTK position
+- `[env:rover-cyd]` uses `board_build.partitions = min_spiffs.csv`: two 0x1E0000 (1.875 MB) app slots instead of 0x140000. `nvs` stays at 0x9000/0x5000, so presets survive; nothing uses SPIFFS. The first flash of 0.16.0 must be a normal `pio run -e rover-cyd -t upload` (writes the new partition table), never `erase_flash`
+- `config.h` and `secrets.cpp` (gitignored) need the new rover constants and `OTA_USER` / `OTA_PASSWORD` in rover builds; see the `.example` files
+
 ## [0.15.1] - 2026-12-07
 
 Version-only release, published only to `iot.katatai.com/ota`. It proves the base station updates through the new server before `rtk-ota.top` is retired. No functional change.

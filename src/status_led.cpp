@@ -82,9 +82,18 @@ void ledUpdate(bool wifiOk, bool gnssOk, bool ntpOk, bool mqttOk, bool ntripOk) 
                 _current    = selectPattern(wifiOk, gnssOk, ntpOk, mqttOk, ntripOk);
                 _blinksLeft = _current.count;
 
+#ifdef MODE_ROVER
+                // Rover watchdog: only a GNSS I2C error or an NTRIP/corrections
+                // problem counts. WiFi alone (lost WiFi already shows as stale
+                // corrections) and MQTT never reboot the rover while leveling.
+                if (gnssOk && ntripOk) {
+                    _lastOkMs = now;
+                }
+#else
                 if (_current.color == COLOR_BLUE) {
                     _lastOkMs = now;
                 }
+#endif
 
                 if (wifiOk != _prevWifi || gnssOk != _prevGnss || ntpOk != _prevNtp ||
                     mqttOk != _prevMqtt || ntripOk != _prevNtrip) {

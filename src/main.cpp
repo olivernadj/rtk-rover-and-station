@@ -17,6 +17,7 @@
 
 #ifdef MODE_ROVER
 #include "ntrip_client.h"
+#include "rover_gate.h"
 #include "display.h"
 #ifdef BOARD_CYD
 #include "display_cyd.h"
@@ -40,6 +41,35 @@ static IDisplay*   display = &_cydDisplay;
 static NullDisplay _nullDisplay;
 static IDisplay*   display = &_nullDisplay;
 #endif
+#endif
+
+#if defined(MODE_ROVER) && defined(OTA_ENABLED)
+// Rover OTA: exactly one check per boot, only while the boot screen is up
+// (accuracy gate not passed yet), once WiFi and the clock are ready. MQTT is
+// held back until this is settled so the CYD (no PSRAM) never runs the MQTT
+// and the OTA TLS sessions at the same time.
+static bool _bootOtaDone = false;
+
+static void onOtaProgress(size_t written, size_t total) {
+    display->otaProgress(written, total);
+}
+
+static void roverBootOta() {
+    if (_bootOtaDone) return;
+    if (gateGet().everPassed) {
+        _bootOtaDone = true;
+        otaBootSkip("main screen already up");
+        return;
+    }
+#ifdef CYD_FAKE_STATE
+    _bootOtaDone = true;
+    otaBootSkip("CYD_FAKE_STATE build");
+    return;
+#endif
+    if (!wifiIsConnected() || !clockIsSet()) return;
+    _bootOtaDone = true;
+    otaBootCheck(onOtaProgress);   // reboots on success; returns otherwise
+}
 #endif
 
 // ── WiFi callbacks ───────────────────────────────────────────────────────────
@@ -111,6 +141,8 @@ void loop() {
 #ifdef MODE_ROVER
     // 2b. Fetch RTCM corrections from caster and push to ZED-F9P
     ntripUpdate();
+    // Accuracy gate on the live solution (boot screen -> HUD, blanking)
+    gateUpdate();
 #ifdef BOARD_CYD
     // Poll touch first so a tap in this loop iteration is reflected by
     // display->update() below in the same frame.
@@ -120,11 +152,19 @@ void loop() {
         else if (ev.gesture == TouchGesture::LongPress) display->savePreset  ((uint8_t)ev.button);
     }
 #endif
-    display->update(gnssGetData());
+    // The HUD shows the live solution; gnssGetData() (cached last RTK
+    // position) is for MQTT metrics only.
+    display->update(gnssGetLiveData());
 #endif
 
+#if defined(MODE_ROVER) && defined(OTA_ENABLED)
+    // 2c. Rover: the one OTA check of this boot, then MQTT
+    roverBootOta();
+    if (_bootOtaDone) mqttUpdate();
+#else
     // 2c. MQTT: start once WiFi + NTP are up, report events, auth back-off
     mqttUpdate();
+#endif
 
     // 3. Check NTP sync (latches true; reset on WiFi disconnect)
     if (!_ntpSynced && wifiIsConnected()) {
@@ -149,8 +189,8 @@ void loop() {
         }
     }
 
-#ifdef OTA_ENABLED
-    // 5. Check for OTA firmware update
+#if defined(OTA_ENABLED) && defined(MODE_STATIONARY)
+    // 5. Check for OTA firmware update (base station: periodic poll)
     otaUpdate();
 #endif
 
@@ -159,7 +199,8 @@ void loop() {
 #ifdef MODE_STATIONARY
     ntripOk = ntripBroadcasterAnyConnected();
 #elif defined(MODE_ROVER)
-    ntripOk = ntripIsConnected() && gnssGetData().corr_age < 60;
+    // Live correction age (not the age of the cached RTK position).
+    ntripOk = ntripIsConnected() && gnssCorrAgeS() < 60.0f;
 #else
     ntripOk = true;
 #endif

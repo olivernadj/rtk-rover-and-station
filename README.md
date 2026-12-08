@@ -186,7 +186,9 @@ Published to `mqtt/metrics/v2` as JSON:
 
 An alternate rover host targeting the **ESP32-2432S028 USB-C** "Cheap Yellow Display" (plain ESP32-WROOM-32 + 320x240 ILI9341 TFT + resistive XPT2046 touch + onboard active-LOW RGB LED). Ships a full interactive HUD; the ESP32-S3 rover env is unchanged and still supported.
 
-**Heap note (0.14.0):** the CYD has no PSRAM. MQTT over TLS adds one TLS session (~40-50 KB of internal heap while connected) plus the 6 KB esp_mqtt task stack; NTRIP stays plain TCP (iot.katatai.com:2101), so no second session. The binary grew to ~1.08 MB (83 % of the 1.25 MB app partition). `display->init()` runs before WiFi/MQTT so the HUD sprite still gets its contiguous block; check `[MQTT] Connected ... (heap free=... largest=...)` in the log on the first boot.
+**Heap note (0.14.0):** the CYD has no PSRAM. MQTT over TLS adds one TLS session (~40-50 KB of internal heap while connected) plus the 6 KB esp_mqtt task stack; NTRIP stays plain TCP (iot.katatai.com:2101), so no second session. `display->init()` runs before WiFi/MQTT so the HUD sprite still gets its contiguous block; check `[MQTT] Connected ... (heap free=... largest=...)` in the log on the first boot.
+
+**Partitions + OTA (0.16.0):** `env:rover-cyd` uses `board_build.partitions = min_spiffs.csv`: two 0x1E0000 (1.875 MB) OTA app slots instead of the stock 0x140000 (the 0.16.0 binary is ~1.16 MB, which would be ~88 % of the old slot). `nvs` stays at 0x9000/0x5000, so the saved presets survive; nothing uses SPIFFS. The first 0.16.0 flash must be a normal USB `pio run -e rover-cyd -t upload` (it writes the new partition table) -- **never `erase_flash`**, that wipes the presets. After that the CYD updates over the air: **one** manifest check (key `rover-cyd`) per boot while the boot screen is up, once WiFi + time are ready; MQTT starts after it (so only one TLS session at a time; see the `[OTA] Heap at manifest check` line). A failed check shows `[SKIP]` and is not retried until the next boot.
 
 ### Wiring
 
@@ -200,21 +202,27 @@ GNSS I2C comes out on the CYD's **CN1** header (not P3 -- P3's `IO35` is input-o
 
 The URTK1.2 ZED-F9P is fine on its own 5V USB-C for power (dedicated phone charger works); share only `GND + SDA + SCL` with the CYD so WiFi noise from the CYD rail doesn't ride into the ZED's supply.
 
+### Boot screen + accuracy gate
+
+At power-up the CYD shows a Linux-style boot log (GLCD 6x8 font, design reference [docs/boot-screen-drafts.html](docs/boot-screen-drafts.html)), one line per stage, updated in place: `GNSS`, `WiFi`, `Time`, `Update`, `MQTT`, `NTRIP`, `Satellites`, `RTK float`, `RTK fixed` with `[ OK ]` green, `[WARN]` yellow, `[FAIL]` red, `[SKIP]` grey, `[ .. ]` cyan. The failing line is the cue (colour + value, e.g. `[FAIL] NTRIP  ERROR - Bad Password, retrying`, over-limit hAcc/vAcc in yellow); the bottom line names the first unmet gate condition and the time since boot. `Update` and `MQTT` never block; `Time` is only needed for OTA/MQTT TLS.
+
+The HUD appears when the **accuracy gate** has held for 2 s (`ACC_GATE_*` in `config.h`): RTK fixed, correction age < 5 s, hAcc <= 2.0 cm, vAcc <= 3.0 cm, fresh 4 Hz PVT data. It is evaluated on the live solution (never the cached last-RTK position). If the gate is lost during operation the HUD stays (no layout jump), the numbers blank at once (`--.--`) and a red bar names the failing item (`NOT ACCURATE · RTK FLOAT`, `NOT ACCURATE · vAcc 4.1 cm`, `NOT ACCURATE · CORRECTIONS 12 s`); they return after the gate holds 2 s again. The boot screen only comes back after a reboot.
+
 ### HUD layout
 
 - **Header** -- WiFi bars + SSID + RSSI, NTRIP status dot (green when corrections are flowing), UTC clock
 - **Pill (`A/B/C/D`)** -- background color encodes RTCM correction freshness: green <5 s, amber <15 s, red beyond
 - **Target + current cells** -- selected preset's saved coords next to the live rover coords
-- **Hero `↔/↕` band** -- horizontal + vertical distance from the rover to the selected preset; smoothed over a 10 s rolling average of position samples so the numbers don't jitter. `↕` is signed: positive = rover above the reference, negative = below
+- **Hero `↔/↕` band** -- horizontal + vertical distance from the rover to the selected preset, from the average of the last 2 positions (0.5 s at 4 Hz, one sample per new position). `↕` is signed: positive = rover above the reference, negative = below
 - **Stats row** -- total SATS, AGE (RTCM correction age, color-coded like the pill), DOP
 - **Button row** -- four buttons A/B/C/D with three visual states: empty outline (no saved position), filled (saved), accent ring (selected)
 
 ### Interaction
 
 - **Tap** `A`/`B`/`C`/`D` -> select that register (pill letter, target cell, hero band all retarget)
-- **Long-press** (>= 700 ms) `A`/`B`/`C`/`D` -> save the rover's current position (10 s average) into that slot; button flashes accent-filled as confirmation
+- **Long-press** (>= 700 ms) `A`/`B`/`C`/`D` -> save the rover's current position (average of the accurate positions of the last 10 s) into that slot; button flashes accent-filled as confirmation. Ignored while the gate does not hold
 - Saved presets persist across reboot (NVS `rover-pres` namespace)
-- First 3D fix after a fresh flash auto-populates slot `A` so the delta band has something to show immediately
+- When the gate first passes and slot `A` is empty, it is auto-populated so the delta band has something to show immediately
 
 ### Build + flash
 
@@ -222,7 +230,9 @@ The URTK1.2 ZED-F9P is fine on its own 5V USB-C for power (dedicated phone charg
 pio run -e rover-cyd -t upload --upload-port /dev/ttyUSB0
 ```
 
-Bench-test the HUD without a ZED attached by uncommenting `-D CYD_FAKE_STATE` in the env's `build_flags` -- `display_cyd.cpp`'s rotator cycles `selected`, `corr_age`, and delta values so every visual branch is exercised.
+Never add `-t erase` / `erase_flash`: the presets live in NVS.
+
+Bench-test without a ZED attached by uncommenting `-D CYD_FAKE_STATE` in the env's `build_flags`: the boot stages advance on a timer, the gate passes after ~19 s, a simulated vAcc excursion every 45 s shows the red bar, and `display_cyd.cpp`'s rotator cycles `selected`, `corr_age`, and delta values on the HUD. The real OTA check is skipped in that build. (Without a ZED the real GNSS stays in error, so the health watchdog still reboots after 15 min.)
 
 ## Adding a Display Driver (Rover)
 
@@ -234,7 +244,7 @@ Bench-test the HUD without a ZED attached by uncommenting `-D CYD_FAKE_STATE` in
 
 OTA is opt-in. Add `-D OTA_ENABLED` to `build_flags` in `platformio.ini` to enable it. Without this flag, zero OTA code is compiled.
 
-When enabled, the device polls a manifest URL every 5 minutes over HTTPS with Basic Auth. If the firmware version has changed, it closes its NTRIP connections, publishes MQTT `offline` and stops the MQTT client (planned disconnect, frees the TLS heap), streams the new binary directly to flash using an internal SRAM IO buffer, shuts down WiFi to ensure exclusive SPI bus access, verifies the image hash, and reboots automatically. Each check logs the internal heap (`[OTA] Heap at manifest check: free=... largest=... min=...`).
+When enabled, the base station polls a manifest URL every 5 minutes over HTTPS with Basic Auth; rovers check once per boot (while the boot screen is up). Manifest keys: `stationary`, `rover`, `rover-cyd`. If the firmware version has changed, it closes its NTRIP connections, publishes MQTT `offline` and stops the MQTT client (planned disconnect, frees the TLS heap), streams the new binary directly to flash using an internal SRAM IO buffer, shuts down WiFi to ensure exclusive SPI bus access, verifies the image hash, and reboots automatically. Each check logs the internal heap (`[OTA] Heap at manifest check: free=... largest=... min=...`).
 
 Configure the server URL in `src/config.h` and credentials in `src/secrets.cpp`. See [docs/OTA.md](docs/OTA.md) for full instructions on setting up your own OTA server.
 

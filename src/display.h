@@ -2,6 +2,7 @@
 #ifdef MODE_ROVER
 
 #include "gnss.h"
+#include <stddef.h>
 
 // Abstract display interface.
 // Concrete drivers (OLED, TFT, …) subclass IDisplay and implement init()/update().
@@ -16,6 +17,11 @@ public:
     // passive drivers (OLED text, NullDisplay) don't have to.
     virtual void selectPreset(uint8_t /*i*/) {}
     virtual void savePreset  (uint8_t /*i*/) {}
+
+    // Rover OTA at boot: called from the OTA code (loop task) when the check
+    // starts / changes state (0, 0) and while the image downloads. Drivers
+    // with a boot screen redraw it here; the loop is blocked meanwhile.
+    virtual void otaProgress(size_t /*written*/, size_t /*total*/) {}
 };
 
 // Default no-op implementation used until a real driver is connected.
